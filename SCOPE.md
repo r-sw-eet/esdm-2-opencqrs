@@ -114,10 +114,10 @@ The other two wire knobs are equally controllable:
 | aggregate fold / `apply`         | one `@StateRebuilding public TaskState on(TaskAddedEvent e, TaskState state)` per event                                |
 | 0001 state machine `states`      | a `status` field on the write-model record                                                                             |
 | 0001 `admits[].when` + 0002 FEEL | a compiled Java boolean guard at the top of the `@CommandHandling` method, throwing `IllegalTransitionException`       |
-| read model + projection          | `@Document("rm_tasks")` row record + Spring Data `MongoRepository` + `@EventHandling("<read-model>")` projector        |
+| read model + projection          | `@Document("rm_tasks")` row record + a `Subscription.Definition` projector run by the worker (`support/Subscription`)  |
 | query                            | `@RestController` `GET /{context}/{query}` over the repository                                                         |
 | command HTTP                     | `@RestController` `POST /{context}/{command}` -> `CommandRouter.send(...)`                                             |
-| policy (reaction)                | `@EventHandling("<policy>")` component that builds a command and sends it through `CommandRouter`                      |
+| policy (reaction)                | a `Subscription.Definition` component that builds a command and sends it through `CommandRouter`                       |
 | GWT feature / scenario           | `@CommandHandlingTest` class using `CommandHandlingTestFixture`                                                        |
 | 0004 dev contract                | `@RestController` serving `/_dev/catalog`, `/_dev/bpmn`, `/_dev/events` + permissive CORS                              |
 
@@ -125,33 +125,33 @@ The other two wire knobs are equally controllable:
 
 The family answers 409 on a rejected domain rule. One `@RestControllerAdvice` maps:
 
-| Exception                              | Status | Meaning                                  |
-|----------------------------------------|--------|------------------------------------------|
-| `CommandSubjectAlreadyExistsException` | 409    | `PRISTINE` violated (create on existing) |
-| `CommandSubjectDoesNotExistException`  | 404    | `EXISTS` violated (mutate on missing)    |
-| emitted `IllegalTransitionException`   | 409    | 0001 state machine refused the command   |
-| emitted `GuardViolationException`      | 409    | 0002 FEEL precondition refused it        |
-| `ConcurrencyException`                 | 409    | append precondition lost a race          |
+| Exception                              | Status | Meaning                                                             |
+|----------------------------------------|--------|---------------------------------------------------------------------|
+| `CommandSubjectAlreadyExistsException` | 409    | `PRISTINE` violated (create on existing)                            |
+| emitted `IllegalTransitionException`   | 409    | 0001 state machine refused the command, or a mutate found no events |
+| emitted `GuardViolationException`      | 409    | 0002 FEEL precondition refused it                                   |
+| `ConcurrencyException`                 | 409    | append precondition lost a race                                     |
 
-**Correction from the build.** A guarded mutate command must be emitted with
-`SubjectCondition.NONE`, not `EXISTS`. `CommandRouter` checks the subject condition *before* the
-handler runs, so `EXISTS` would answer an unknown aggregate with 404 - but the C4 golden requires
-409 `ILLEGAL_TRANSITION` with `is not allowed while "undefined"`, because the state machine guard is
-what refuses it. `EXISTS` is only emitted for mutate/delete commands the model does *not* guard.
+**Correction from the build.** Every mutate or delete command is emitted with
+`SubjectCondition.NONE`, never `EXISTS`. `CommandRouter` checks the subject condition *before* the
+handler runs, so `EXISTS` would answer an unknown aggregate with 404 - but the family answer (set by
+nimbus, pinned by the C4 goldens `rename-unknown` and `rename-unknown-company`) is 409
+`ILLEGAL_TRANSITION` with `<command> is not allowed while "undefined"`. A guarded command gets it
+from the state machine check; an unguarded one from an emitted `state == null` check that runs first.
 
 Both emitted exceptions extend an emitted `DomainRuleException`. A model's `rejection:` says a
 command must be refused, not which rule refuses it, so emitted scenario tests assert the supertype.
 
 ### Projection progress
 
-OpenCQRS's `EventHandlingProcessor` tracks per-group progress via a `ProgressTracker` bean. Shipped
-implementations are `JdbcProgressTracker` (durable, SQL) and `InMemoryProgressTracker` (replays
-everything on restart). Our read side is MongoDB, and adding Postgres purely for a cursor table
-would put three datastores in the compose file.
+The read side does not use OpenCQRS's `EventHandlingProcessor`. Its progress and failure state live
+in one process, which breaks once the api and the worker run apart (Generator Proposal 1002): the
+api could not report what the worker halted on, and two processes could not share a halt.
 
-**Decision:** emit an app-local `MongoProgressTracker implements ProgressTracker`, wired through
-`opencqrs.event-handling.standard.progress.tracker-ref`. This mirrors what `nimbus-postgres` already
-does by emitting its own `src/eventstore/` store code, and keeps the stack at ESDB + Mongo.
+**Decision:** emit an app-local runner (`support/Subscription`) over a store port (`support/Store`)
+per event store. Cursors, attempt counts, halts and repairs live in the MongoDB collection
+`subscriptions` (`support/Cursor`, `support/Registry`), and `ops` repairs them from the worker
+image. The write side stays on OpenCQRS (`CommandRouter`, `@CommandHandling`).
 
 ---
 
@@ -165,7 +165,7 @@ generated/opencqrs/
   pom.xml                       Spring Boot parent, OpenCQRS starter, spring-boot-starter-data-mongodb,
                                 spring-boot-starter-web, framework-test (test scope)
   Dockerfile                    maven:3.9-eclipse-temurin-21 builder -> eclipse-temurin:21-jre
-  compose.yaml                  api + eventsourcingdb + mongodb
+  compose.yaml                  eventstore + readstore + api + worker (one image, APP_ROLE)
   .dockerignore  .env.example  README.md
   src/main/resources/
     application.properties      esdb.server.uri / api-token, spring.data.mongodb.uri, opencqrs.*
@@ -175,7 +175,6 @@ generated/opencqrs/
     config/
       EventTypeConfiguration.java     PreconfiguredAssignableClassEventTypeResolver, all events
       NimbusEventDataMarshaller.java  data = { payload, nimbusMeta }
-      MongoProgressTracker.java       durable @EventHandling progress in Mongo
       WebConfiguration.java           permissive CORS for the domain console
       ApiExceptionHandler.java        the status mapping above
     write/tasks/task/
@@ -187,11 +186,14 @@ generated/opencqrs/
     read/tasks/tasks/
       TasksRow.java                   @Document("rm_tasks")
       TasksRepository.java            MongoRepository
-      TasksProjector.java             @EventHandling("tasks")
+      TasksProjector.java             subscription tasks_1 (from the start)
       TasksQueryController.java       GET /tasks/find-tasks
     policies/
-      NotifyOnTaskAddedPolicy.java    @EventHandling -> CommandRouter.send
+      NotifyOnTaskAddedPolicy.java    subscription policy_notify_on_task_added_1 -> CommandRouter.send
     dev/DevController.java            /_dev/catalog | /_dev/bpmn | /_dev/events
+    support/                          Store, Write, Failure, Registry, Cursor, Subscription, Worker, Ops, ...
+  modules.json                        where each 1001 module lives
+  ops                                 the repair CLI (`ops status`, `retry`, `skip`, ...)
   src/test/java/app/todo/
     TaskLifecycleTest.java            @CommandHandlingTest, one @Test per GWT scenario
 ```
