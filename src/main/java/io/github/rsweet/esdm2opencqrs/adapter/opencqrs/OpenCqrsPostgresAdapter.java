@@ -72,9 +72,15 @@ public final class OpenCqrsPostgresAdapter extends OpenCqrsAdapter {
         return PostgresBootstrap.applicationProperties(appName);
     }
 
+
     @Override
-    protected String devController(String basePackage) {
-        return PostgresBootstrap.devController(basePackage);
+    protected String healthController(String basePackage) {
+        return Bootstrap.healthController(basePackage, "postgres");
+    }
+
+    @Override
+    protected String storeTemplate() {
+        return "Postgres";
     }
 
     @Override

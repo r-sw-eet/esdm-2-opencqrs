@@ -1,0 +1,300 @@
+{
+  "format": "esdm-extensions.io/modules/v1",
+  "generator": "esdm-2-opencqrs",
+  "target": "opencqrs-eventsourcingdb",
+  "language": "java",
+  "eventStore": "eventsourcingdb",
+  "readStore": "mongodb",
+  "app": "todo",
+  "model": {
+    "aggregates": [
+      {
+        "name": "task",
+        "commands": [
+          "add-task",
+          "rename-task",
+          "set-completion",
+          "delete-task"
+        ]
+      }
+    ],
+    "readModels": [
+      {
+        "name": "tasks",
+        "search": false
+      },
+      {
+        "name": "deleted-tasks",
+        "search": false
+      }
+    ],
+    "policies": [],
+    "processManagers": [],
+    "eventHandlers": [],
+    "boundaries": [],
+    "externalSystems": []
+  },
+  "modules": {
+    "store": {
+      "files": [
+        "src/main/java/app/todo/support/Store.java",
+        "src/main/java/app/todo/config/StoreConfiguration.java"
+      ],
+      "functions": {
+        "load": "load",
+        "append": "append",
+        "observe": "observe",
+        "head": "head",
+        "probe": "probe",
+        "recent": "recent",
+        "classify": "classify"
+      }
+    },
+    "write": {
+      "files": [
+        "src/main/java/app/todo/support/Write.java"
+      ],
+      "functions": {
+        "create": "create",
+        "mutate": "mutate",
+        "backoff": "backoff",
+        "assert_safe_id": "assertSafeId",
+        "minted_id": "mintedId",
+        "replayed": "replayed"
+      }
+    },
+    "aggregate.task": {
+      "files": [
+        "src/main/java/app/todo/write/tasks/task/TaskHandlers.java",
+        "src/main/java/app/todo/write/tasks/task/TaskCommands.java"
+      ],
+      "functions": {
+        "evolve": "evolve",
+        "fold": "fold",
+        "admit": "admit",
+        "subject": "subject",
+        "decide_add_task": "decideAddTask",
+        "run_add_task": "runAddTask",
+        "decide_rename_task": "decideRenameTask",
+        "run_rename_task": "runRenameTask",
+        "decide_set_completion": "decideSetCompletion",
+        "run_set_completion": "runSetCompletion",
+        "decide_delete_task": "decideDeleteTask",
+        "run_delete_task": "runDeleteTask"
+      }
+    },
+    "errors": {
+      "files": [
+        "src/main/java/app/todo/support/Errors.java",
+        "src/main/java/app/todo/config/ApiExceptionHandler.java"
+      ],
+      "functions": {
+        "subject_not_pristine": "subjectNotPristine",
+        "concurrency_conflict": "concurrencyConflict",
+        "illegal_transition": "illegalTransition",
+        "guard_violation": "guardViolation",
+        "invalid_id": "invalidId",
+        "invalid_input": "invalidInput",
+        "is_transient": "isTransient",
+        "is_refusal": "isRefusal",
+        "is_misconfigured": "isMisconfigured",
+        "to_http": "toHttp"
+      }
+    },
+    "failure": {
+      "files": [
+        "src/main/java/app/todo/support/Failure.java"
+      ],
+      "functions": {
+        "classify": "classify",
+        "delay": "delay",
+        "handle_or_halt": "handleOrHalt",
+        "value_or_halt": "valueOrHalt",
+        "read_or_halt": "readOrHalt"
+      }
+    },
+    "registry": {
+      "files": [
+        "src/main/java/app/todo/support/Registry.java"
+      ],
+      "functions": {
+        "register": "register",
+        "retrying": "retrying",
+        "passed": "passed",
+        "failed": "failed",
+        "halt": "halt",
+        "halt_process": "haltProcess",
+        "retry": "retry",
+        "skip": "skip",
+        "statuses": "statuses",
+        "halted": "halted",
+        "halted_processes": "haltedProcesses",
+        "degraded": "degraded"
+      }
+    },
+    "cursor": {
+      "files": [
+        "src/main/java/app/todo/support/Cursor.java"
+      ],
+      "functions": {
+        "load": "load",
+        "save": "save",
+        "ensure": "ensure",
+        "carry_over": "carryOver"
+      }
+    },
+    "subscription": {
+      "files": [
+        "src/main/java/app/todo/support/Subscription.java"
+      ],
+      "functions": {
+        "run": "run",
+        "window.admit": "Window.admit",
+        "window.done": "Window.done",
+        "lanes.queue": "Lanes.queue"
+      }
+    },
+    "reaction": {
+      "files": [
+        "src/main/java/app/todo/support/Reaction.java"
+      ],
+      "functions": {
+        "causation_id": "causationId",
+        "minted_id": "mintedId"
+      }
+    },
+    "process": {
+      "files": [],
+      "functions": {}
+    },
+    "projection.tasks": {
+      "files": [
+        "src/main/java/app/todo/read/tasks/tasks/TasksProjector.java"
+      ],
+      "functions": {
+        "key_tasks": "keyTasks",
+        "project_tasks": "projectTasks"
+      }
+    },
+    "projection.deleted-tasks": {
+      "files": [
+        "src/main/java/app/todo/read/tasks/deletedtasks/DeletedTasksProjector.java"
+      ],
+      "functions": {
+        "key_deleted_tasks": "keyDeletedTasks",
+        "project_deleted_tasks": "projectDeletedTasks"
+      }
+    },
+    "rows": {
+      "files": [
+        "src/main/java/app/todo/support/Rows.java",
+        "src/main/java/app/todo/support/MongoStore.java",
+        "src/main/java/app/todo/config/ReadStoreConfiguration.java"
+      ],
+      "functions": {
+        "upsert": "upsert",
+        "delete": "delete",
+        "find": "find",
+        "page": "page",
+        "distinct": "distinct",
+        "ensure_indexes": "ensureIndexes"
+      }
+    },
+    "query": {
+      "files": [
+        "src/main/java/app/todo/support/QueryEngine.java",
+        "src/main/java/app/todo/support/Text.java",
+        "src/main/java/app/todo/support/MongoStore.java"
+      ],
+      "functions": {
+        "parse_params": "parseParams",
+        "run": "run",
+        "reindex": "reindex",
+        "words": "words",
+        "sort_copy": "sortCopy"
+      }
+    },
+    "boundary": {
+      "files": [],
+      "functions": {}
+    },
+    "app": {
+      "files": [
+        "src/main/java/app/todo/Application.java",
+        "src/main/java/app/todo/support/Worker.java",
+        "src/main/java/app/todo/config/HealthController.java",
+        "src/main/java/app/todo/dev/DevController.java",
+        "src/main/java/app/todo/support/Ops.java",
+        "src/main/java/app/todo/support/Telemetry.java",
+        "src/main/java/app/todo/support/TelemetryFilter.java",
+        "src/main/java/app/todo/support/SubscriptionIds.java"
+      ],
+      "functions": {
+        "main": "main",
+        "probe_stores": "probeStores",
+        "health": "health",
+        "health_subscriptions": "healthSubscriptions",
+        "dev_catalog": "devCatalog",
+        "dev_bpmn": "devBpmn",
+        "dev_events": "devEvents",
+        "ops_status": "opsStatus",
+        "ops_retry": "opsRetry",
+        "ops_skip": "opsSkip",
+        "ops_retry_instance": "opsRetryInstance",
+        "ops_skip_instance": "opsSkipInstance"
+      }
+    }
+  },
+  "names": {
+    "subscriptions": [
+      {
+        "id": "tasks_1",
+        "kind": "projection",
+        "item": "tasks",
+        "start": "beginning"
+      },
+      {
+        "id": "deleted_tasks_1",
+        "kind": "projection",
+        "item": "deleted-tasks",
+        "start": "beginning"
+      }
+    ],
+    "collections": {
+      "subscriptions": "subscriptions",
+      "inboundCalls": "inbound_calls",
+      "rows": {
+        "deleted-tasks": "rm_deleted_tasks",
+        "tasks": "rm_tasks"
+      },
+      "processInstances": {},
+      "processInbox": {}
+    },
+    "roles": [
+      "api",
+      "worker",
+      "all"
+    ],
+    "services": [
+      "eventstore",
+      "readstore",
+      "api",
+      "worker"
+    ],
+    "ops": [
+      "status",
+      "retry",
+      "skip",
+      "retry-instance",
+      "skip-instance"
+    ],
+    "healthStatus": [
+      "httpApi",
+      "eventStore",
+      "readStore",
+      "subscriptions",
+      "processes"
+    ]
+  }
+}
+

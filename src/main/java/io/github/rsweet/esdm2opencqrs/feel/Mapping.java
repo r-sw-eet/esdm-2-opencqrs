@@ -49,9 +49,14 @@ public final class Mapping {
 
     /** Binding errors for every value expression, prefixed with the key they came from. */
     public static List<String> validate(Map<String, FeelNode> mapping, List<String> allowedFields) {
+        return validate(mapping, allowedFields, Map.of());
+    }
+
+    /** As above, plus the arithmetic gate over the declared types of the handled event's fields. */
+    public static List<String> validate(Map<String, FeelNode> mapping, List<String> allowedFields, Map<String, String> fieldTypes) {
         List<String> errors = new ArrayList<>();
         mapping.forEach((key, value) ->
-                Feel.validate(value, allowedFields).forEach(error -> errors.add(key + ": " + error)));
+                Feel.validate(value, allowedFields, fieldTypes).forEach(error -> errors.add(key + ": " + error)));
         return errors;
     }
 

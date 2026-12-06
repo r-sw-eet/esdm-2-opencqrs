@@ -56,7 +56,8 @@ class OpenCqrsAdapterTest {
     @Test
     void shipsTheNimbusEnvelopeMarshaller() {
         assertThat(file("src/main/java/app/todo/config/NimbusEventDataMarshaller.java"))
-                .contains("return Map.of(\"payload\", payload, \"nimbusMeta\", metaData);");
+                .contains("return Map.of(\"payload\", payload, Write.META, metaData);");
+        assertThat(file("src/main/java/app/todo/support/Write.java")).contains("String META = \"nimbusMeta\";");
         assertThat(file("src/main/java/app/todo/config/EventTypeConfiguration.java"))
                 .contains("return new EventSource(\"https://esdm-extensions.io/todo\");");
     }
@@ -87,12 +88,12 @@ class OpenCqrsAdapterTest {
     @Test
     void projectsTheAnchorEventAsAnInsertAndTheDeleteAsARemoval() {
         String projector = file("src/main/java/app/todo/read/tasks/tasks/TasksProjector.java");
-        assertThat(projector).contains("repository.save(new TasksRow(event.id(), event.title(), false));");
-        assertThat(projector).contains("repository.deleteById(event.id());");
+        assertThat(projector).contains("rows.upsert(new TasksRow(event.id(), event.title(), false));");
+        assertThat(projector).contains("rows.delete(event.id());");
 
         // Same delete event, different read model: here it is the anchor, so it inserts.
         assertThat(file("src/main/java/app/todo/read/tasks/deletedtasks/DeletedTasksProjector.java"))
-                .contains("repository.save(new DeletedTasksRow(event.id(), event.title()));");
+                .contains("rows.upsert(new DeletedTasksRow(event.id(), event.title()));");
     }
 
     /** 0004 rule: the row keys a finder returns must match the catalog's column names. */

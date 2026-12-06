@@ -36,8 +36,14 @@ public sealed interface FeelNode {
     record Quantified(boolean everyone, String variable, FeelNode collection, FeelNode predicate)
             implements FeelNode {}
 
+    /** {@code events[type = "x"]}: the items of a list for which the condition holds (proposal 0007). */
+    record Filter(FeelNode list, FeelNode condition) implements FeelNode {}
+
     /** {@code if c then a else b}. Lowest precedence, so the branches are whole expressions. */
     record Conditional(FeelNode condition, FeelNode whenTrue, FeelNode whenFalse) implements FeelNode {}
+
+    /** A context literal {@code { a: x, "b-c": y }} inside an expression, keys in source order. */
+    record Context(java.util.LinkedHashMap<String, FeelNode> entries) implements FeelNode {}
 
     /**
      * A function call. Carrying arguments is what makes {@code date}, {@code duration},

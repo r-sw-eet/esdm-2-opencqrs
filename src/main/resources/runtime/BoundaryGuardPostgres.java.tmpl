@@ -1,0 +1,30 @@
+package {{pkg}}.support;
+
+import com.opencqrs.esdb.client.Precondition;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import tools.jackson.databind.json.JsonMapper;
+
+/** The store-side half of a boundary check: the append fails when an event of the instance arrived after the read. */
+public final class BoundaryGuard {
+
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+
+    private BoundaryGuard() {}
+
+    public static Precondition guard(Long after, List<Store.Clause> clauses) {
+        List<Map<String, Object>> selectors = new ArrayList<>();
+        for (Store.Clause clause : clauses) {
+            Map<String, Object> selector = new LinkedHashMap<>();
+            selector.put("type", clause.type());
+            selector.put("fields", clause.fields());
+            selectors.add(selector);
+        }
+        Map<String, Object> guard = new LinkedHashMap<>();
+        guard.put("after", after);
+        guard.put("clauses", selectors);
+        return new Precondition.EventQlQueryIsTrue(new com.opencqrs.esdb.client.eventql.EventQuery(Store.GUARD_PREFIX + JSON.writeValueAsString(guard)));
+    }
+}

@@ -1,0 +1,491 @@
+package {{pkg}}.support;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Timestamp;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import javax.sql.DataSource;
+import tools.jackson.databind.ObjectMapper;
+
+/**
+ * The event store port on PostgreSQL: reads, the feed, boundary queries and the probe over the
+ * {@code eventstore} table. Appends hold advisory lock 4711 and notify channel {@code eventstore} on commit.
+ */
+public final class Store {
+
+    public static final String TABLE = "eventstore";
+    public static final long APPEND_LOCK = 4711;
+    /** Held while api and worker create the schema at boot. */
+    public static final long SCHEMA_LOCK = 4712;
+    public static final String CHANNEL = "eventstore";
+
+    /** Marks a boundary guard this store judges in SQL, carried in the framework's query precondition. */
+    public static final String GUARD_PREFIX = "esdm-boundary-guard:";
+
+    /** Rows one feed read takes at most: a catch-up over a long history never loads it whole. */
+    public static final int FEED_PAGE = 100;
+
+    /** A caught-up feed looks again this often beside the notifications, in case one was missed. */
+    public static final int POLL_INTERVAL_MS = 2_000;
+
+    /** A feed waits this long for one page: reads queued for a pooled connection must not hide an outage. */
+    public static final long READ_DEADLINE_MS = 10_000;
+
+    /** The whole append (lock wait, boundary reads, insert) and the schema statements get this long, then fail as an outage. */
+    public static final long WRITE_DEADLINE_MS = 20_000;
+
+    /** Appends one group commit takes into its transaction at most; one batch is in flight at a time. */
+    public static final int APPEND_BATCH = 32;
+
+    /** A pool waits at most this long for a connection, below READ_DEADLINE_MS so a refused login surfaces. */
+    public static final long PG_CONNECT_TIMEOUT_MS = 5_000;
+
+    /** Connections the feeds share, apart from the command pool. */
+    public static final int FEED_POOL = 3;
+
+    /** Connections of commands, boundary checks, health and dev reads. */
+    public static final int COMMAND_POOL = 10;
+
+    private static final java.util.concurrent.ExecutorService FEED_READS =
+            java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+
+    private static final String COLUMNS = "id, subject, type, data, recorded_on";
+
+    private final DataSource dataSource;
+    private final DataSource feeds;
+    private final ObjectMapper json;
+
+    public Store(DataSource dataSource, ObjectMapper json) {
+        this(dataSource, dataSource, json);
+    }
+
+    /** Commands and reads go through {@code dataSource}, feed pages through their own pool {@code feeds}. */
+    public Store(DataSource dataSource, DataSource feeds, ObjectMapper json) {
+        this.dataSource = dataSource;
+        this.feeds = feeds;
+        this.json = json;
+    }
+
+    /** The feeds' pool: FEED_POOL connections. */
+    public static DataSource feedPool(String url, String user, String password) {
+        return pool("feeds", FEED_POOL, url, user, password);
+    }
+
+    /** The app's pool for everything but the feeds: COMMAND_POOL connections. */
+    public static DataSource commandPool(String url, String user, String password) {
+        return pool("commands", COMMAND_POOL, url, user, password);
+    }
+
+    // A wait for a connection is bounded by PG_CONNECT_TIMEOUT_MS, a wait for an answer by READ_DEADLINE_MS.
+    private static DataSource pool(String name, int size, String url, String user, String password) {
+        com.zaxxer.hikari.HikariConfig config = new com.zaxxer.hikari.HikariConfig();
+        config.setPoolName(name);
+        config.setJdbcUrl(url);
+        config.setUsername(user);
+        config.setPassword(password);
+        config.setMaximumPoolSize(size);
+        config.setConnectionTimeout(PG_CONNECT_TIMEOUT_MS);
+        config.addDataSourceProperty("socketTimeout", String.valueOf(READ_DEADLINE_MS / 1_000));
+        // The boot probe reports a refused login; the pool itself opens lazily.
+        config.setInitializationFailTimeout(-1);
+        return new com.zaxxer.hikari.HikariDataSource(config);
+    }
+
+    /** The store ended the stream (shutting down, restarting): read again from the cursor. */
+    public static final class Closed extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        public Closed(String message) {
+            super(message);
+        }
+    }
+
+    /** One equality selector of a boundary: an event type and the payload fields it must carry. */
+    public record Clause(String type, Map<String, Object> fields) {}
+
+    /** An open feed: {@code next} blocks for the next event, null once closed. */
+    public interface Feed {
+        Subscription.Event next() throws InterruptedException;
+
+        void close();
+    }
+
+    // ---- the store's own answer ----------------------------------------------------------------
+
+    // Serialization failure, deadlock, and the server shutting down or starting up.
+    private static final Set<String> TRANSIENT_STATES = Set.of("40001", "40P01", "57P01", "57P02", "57P03");
+    // Credentials, a missing database or table, a missing grant, a schema object whose name is taken: no retry gets past them.
+    private static final Set<String> MISCONFIGURED_STATES = Set.of("3D000", "42P01", "42501", "42P07", "42710");
+
+    /**
+     * What the database answered decides, before any wrapper around it: class 08 and the states above are
+     * transient, every other state is not. A refused precondition of this client is a lost race.
+     */
+    public static Failure.Kind classify(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = Failure.next(cause)) {
+            if (cause instanceof SQLException sql) {
+                return transientSql(sql) ? Failure.Kind.TRANSIENT : Failure.Kind.FATAL;
+            }
+        }
+        for (Throwable cause = failure; cause != null; cause = Failure.next(cause)) {
+            if (cause instanceof com.opencqrs.esdb.client.ClientException.HttpException http && http.getStatusCode() == 409) {
+                return String.valueOf(http.getMessage()).startsWith("state conflict:") ? Failure.Kind.TRANSIENT
+                        : Failure.Kind.FATAL;
+            }
+        }
+        return null;
+    }
+
+    private static boolean transientSql(SQLException sql) {
+        String state = sql.getSQLState();
+        if (state != null) {
+            return state.startsWith("08") || TRANSIENT_STATES.contains(state);
+        }
+        if (sql instanceof java.sql.SQLTransientConnectionException
+                || sql instanceof java.sql.SQLRecoverableException
+                || sql instanceof java.sql.SQLNonTransientConnectionException) {
+            return true;
+        }
+        for (Throwable cause = sql.getCause(); cause != null; cause = Failure.next(cause)) {
+            if (cause instanceof java.io.IOException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** True for a lost race only: this client refused a precondition with a state conflict. */
+    public static boolean lostRace(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = Failure.next(cause)) {
+            if (cause.getClass().getSimpleName().equals("ConcurrencyException")) {
+                return classify(failure) == Failure.Kind.TRANSIENT;
+            }
+        }
+        return false;
+    }
+
+    /** Credentials, a missing database or table, a missing grant, or a host name that does not resolve at boot. */
+    public static boolean misconfigured(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = Failure.next(cause)) {
+            if (cause instanceof SQLException sql && sql.getSQLState() != null
+                    && (sql.getSQLState().startsWith("28") || MISCONFIGURED_STATES.contains(sql.getSQLState()))) {
+                return true;
+            }
+            if (cause instanceof java.net.UnknownHostException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ---- the port -------------------------------------------------------------------------------
+
+    private interface Rows {
+        void read(ResultSet rows) throws SQLException;
+    }
+
+    private void select(String sql, List<Object> parameters, Rows each) {
+        select(dataSource, sql, parameters, each);
+    }
+
+    private static void select(DataSource source, String sql, List<Object> parameters, Rows each) {
+        try (Connection connection = source.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            for (int i = 0; i < parameters.size(); i++) {
+                statement.setObject(i + 1, parameters.get(i));
+            }
+            try (ResultSet rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    each.read(rows);
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("the event store refused a read: " + e.getMessage(), e);
+        }
+    }
+
+    /** Every event of one subject, oldest first. */
+    public List<Subscription.Event> load(String subject) {
+        List<Subscription.Event> events = new ArrayList<>();
+        select("SELECT " + COLUMNS + " FROM " + TABLE + " WHERE subject = ? ORDER BY id", List.of(subject),
+                rows -> events.add(event(rows)));
+        return events;
+    }
+
+    /** Appends events through the store client, which holds the append lock and judges the preconditions. */
+    public void append(com.opencqrs.esdb.client.EventStoreClient client, List<com.opencqrs.esdb.client.EventCandidate> events,
+            List<com.opencqrs.esdb.client.Precondition> preconditions) {
+        client.write(events, preconditions);
+    }
+
+    // One listener per process wakes every feed: a connection held per feed would drain the pool.
+    private final Object wake = new Object();
+    private long notified;
+    private Thread listener;
+
+    /** The feed of every event after {@code after} (all of them for null), read in pages, woken by notifications. */
+    public Feed observe(Long after) {
+        listen();
+        // The first page is read here: a feed is open only once the store answered a read.
+        Deque<Subscription.Event> first;
+        try {
+            first = page(after == null ? 0L : after);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new Closed("the feed was stopped while it opened");
+        }
+        return new Feed() {
+            private final Deque<Subscription.Event> page = first;
+            private long cursor = after == null ? 0 : after;
+            private volatile boolean closed;
+
+            @Override
+            public Subscription.Event next() throws InterruptedException {
+                while (!closed) {
+                    if (!page.isEmpty()) {
+                        Subscription.Event event = page.removeFirst();
+                        cursor = event.position();
+                        return event;
+                    }
+                    long seen;
+                    synchronized (wake) {
+                        seen = notified;
+                    }
+                    // A notification after this read is not lost: the wait below sees the count move.
+                    page.addAll(page(cursor));
+                    if (page.isEmpty()) {
+                        synchronized (wake) {
+                            if (notified == seen && !closed) {
+                                wake.wait(POLL_INTERVAL_MS);
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+
+            @Override
+            public void close() {
+                closed = true;
+                synchronized (wake) {
+                    wake.notifyAll();
+                }
+            }
+        };
+    }
+
+    /** One page of the feed, or a transient failure once READ_DEADLINE_MS passed without an answer. */
+    private Deque<Subscription.Event> page(long after) throws InterruptedException {
+        java.util.concurrent.Future<Deque<Subscription.Event>> read = FEED_READS.submit(() -> {
+            Deque<Subscription.Event> events = new ArrayDeque<>();
+            select(feeds, "SELECT " + COLUMNS + " FROM " + TABLE + " WHERE id > ? ORDER BY id LIMIT " + FEED_PAGE,
+                    List.of(after), rows -> events.add(event(rows)));
+            return events;
+        });
+        try {
+            return read.get(READ_DEADLINE_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException late) {
+            read.cancel(true);
+            throw new IllegalStateException("the event store did not answer a feed read within " + READ_DEADLINE_MS / 1_000 + " s",
+                    new java.sql.SQLTransientConnectionException("no answer from the event store", "08006"));
+        } catch (java.util.concurrent.ExecutionException failed) {
+            if (failed.getCause() instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new IllegalStateException(failed.getCause());
+        } catch (InterruptedException stopped) {
+            read.cancel(true);
+            throw stopped;
+        }
+    }
+
+    private synchronized void listen() {
+        if (listener != null) {
+            return;
+        }
+        listener = Thread.ofPlatform().daemon().name("eventstore-listener").start(() -> {
+            while (true) {
+                try (Connection connection = dataSource.getConnection()) {
+                    try (Statement statement = connection.createStatement()) {
+                        statement.execute("LISTEN " + CHANNEL);
+                    }
+                    org.postgresql.PGConnection notifications = connection.unwrap(org.postgresql.PGConnection.class);
+                    while (true) {
+                        org.postgresql.PGNotification[] arrived = notifications.getNotifications(POLL_INTERVAL_MS);
+                        if (arrived != null && arrived.length > 0) {
+                            synchronized (wake) {
+                                notified++;
+                                wake.notifyAll();
+                            }
+                        }
+                    }
+                } catch (SQLException | RuntimeException lost) {
+                    // Feeds still poll; listen again once the store answers.
+                    try {
+                        Thread.sleep(POLL_INTERVAL_MS);
+                    } catch (InterruptedException stopped) {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /** The newest event's position, or null for an empty store. */
+    public Long head() {
+        Long[] newest = {null};
+        select("SELECT max(id) FROM " + TABLE, List.of(), rows -> {
+            long value = rows.getLong(1);
+            newest[0] = rows.wasNull() ? null : value;
+        });
+        return newest[0];
+    }
+
+    /** The events any of the clauses selects, oldest first. */
+    public List<Subscription.Event> query(List<Clause> clauses) {
+        List<Subscription.Event> events = new ArrayList<>();
+        if (clauses.isEmpty()) {
+            return events;
+        }
+        List<Object> parameters = new ArrayList<>();
+        String where = selector(clauses, parameters);
+        select("SELECT " + COLUMNS + " FROM " + TABLE + " WHERE " + where + " ORDER BY id", parameters,
+                rows -> events.add(event(rows)));
+        return events;
+    }
+
+    /** The SQL for the clauses, with its parameters; payload values compare as JSON, so numbers stay numbers. */
+    public String selector(List<Clause> clauses, List<Object> parameters) {
+        return selector(clauses, parameters, json);
+    }
+
+    public static String selector(List<Clause> clauses, List<Object> parameters, ObjectMapper json) {
+        List<String> any = new ArrayList<>();
+        for (Clause clause : clauses) {
+            List<String> all = new ArrayList<>();
+            all.add("type = ?");
+            parameters.add(clause.type());
+            clause.fields().forEach((field, value) -> {
+                all.add("data->'payload'->? = ?::jsonb");
+                parameters.add(field);
+                parameters.add(json.writeValueAsString(value));
+            });
+            any.add("(" + String.join(" AND ", all) + ")");
+        }
+        return "(" + String.join(" OR ", any) + ")";
+    }
+
+    /** Creates the event table if it is missing; api and worker may both run it at once, so it holds the lock. */
+    public void prepare() {
+        String schema;
+        try (java.io.InputStream in = Store.class.getResourceAsStream("/schema.sql")) {
+            schema = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.io.IOException | NullPointerException e) {
+            throw new IllegalStateException("schema.sql is missing from the app", e);
+        }
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setNetworkTimeout(Runnable::run, (int) WRITE_DEADLINE_MS);
+            connection.setAutoCommit(false);
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("SELECT pg_advisory_xact_lock(" + SCHEMA_LOCK + ")");
+                statement.execute(schema);
+                misplacedIndex(connection, schema);
+                connection.commit();
+            } catch (SQLException e) {
+                connection.rollback();
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("the event store refused its schema: " + e.getMessage(), e);
+        }
+    }
+
+    // CREATE INDEX IF NOT EXISTS passes silently over a taken name: on another table or other columns the log stays unindexed.
+    private static void misplacedIndex(Connection connection, String schema) throws SQLException {
+        java.util.regex.Matcher named = java.util.regex.Pattern
+                .compile("CREATE (UNIQUE )?INDEX IF NOT EXISTS (\\w+) ON (\\w+) ([^;]+);").matcher(schema);
+        while (named.find()) {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT tablename, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?")) {
+                statement.setString(1, named.group(2));
+                try (ResultSet rows = statement.executeQuery()) {
+                    if (!rows.next()) {
+                        continue;
+                    }
+                    if (!named.group(3).equals(rows.getString(1))) {
+                        throw new SQLException("index " + named.group(2) + " exists on table " + rows.getString(1)
+                                + ", not on " + named.group(3), "42P07");
+                    }
+                    String wanted = indexShape(named.group(1) != null, named.group(4));
+                    String found = rows.getString(2);
+                    String actual = indexShape(found.startsWith("CREATE UNIQUE "), found.substring(found.indexOf(" ON ") + 4)
+                            .replaceFirst("^\\S+ ", ""));
+                    if (!wanted.equals(actual)) {
+                        throw new SQLException("index " + named.group(2) + " is " + found + ", not " + wanted, "42P07");
+                    }
+                }
+            }
+        }
+    }
+
+    // One spelling for a wanted and a found index: unique flag, method, columns; the default method is btree.
+    private static String indexShape(boolean unique, String rest) {
+        String shape = rest.trim().replaceAll("\\s+", " ");
+        if (!shape.startsWith("USING ")) {
+            shape = "USING btree " + shape;
+        }
+        return (unique ? "UNIQUE " : "") + shape;
+    }
+
+    /** An authenticated call that also needs the event table: credentials, database and table at once. */
+    public boolean probe() {
+        select("SELECT 1 FROM " + TABLE + " LIMIT 1", List.of(), rows -> {});
+        return true;
+    }
+
+    /** The newest {@code count} events, newest first. */
+    public List<Subscription.Event> recent(int count) {
+        List<Subscription.Event> events = new ArrayList<>();
+        select("SELECT " + COLUMNS + " FROM " + TABLE + " ORDER BY id DESC LIMIT " + count, List.of(),
+                rows -> events.add(event(rows)));
+        return events;
+    }
+
+    /** A text column holds any subject, so this store refuses none. */
+    public static boolean malformedSubject(Throwable failure) {
+        return false;
+    }
+
+    /** The per-subject sequence of an event, kept by this store only. */
+    public Long playhead(String id) {
+        Long[] playhead = {null};
+        select("SELECT playhead FROM " + TABLE + " WHERE id = ?", List.of(Long.parseLong(id)),
+                rows -> playhead[0] = rows.getLong(1));
+        return playhead[0];
+    }
+
+    @SuppressWarnings("unchecked")
+    private Subscription.Event event(ResultSet rows) throws SQLException {
+        Timestamp recorded = rows.getTimestamp("recorded_on");
+        Object data;
+        try {
+            data = json.readValue(rows.getString("data"), Object.class);
+        } catch (RuntimeException unreadable) {
+            data = null;
+        }
+        return new Subscription.Event(
+                String.valueOf(rows.getLong("id")),
+                rows.getString("type"),
+                rows.getString("subject"),
+                recorded == null ? null : recorded.toInstant(),
+                data instanceof Map<?, ?> map ? (Map<String, ?>) map : null);
+    }
+}

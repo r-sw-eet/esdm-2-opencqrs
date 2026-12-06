@@ -164,10 +164,17 @@ public final class Parser {
         return left;
     }
 
-    /** {@code a.b} binds tighter than any operator. */
+    /** {@code a.b} and the list filter {@code a[condition]} bind tighter than any operator. */
     private FeelNode parsePostfix() {
         FeelNode node = parsePrimary();
-        while (at(".")) {
+        while (at(".") || at("[")) {
+            if (at("[")) {
+                advance();
+                FeelNode condition = parseOr();
+                eat("]");
+                node = new FeelNode.Filter(node, condition);
+                continue;
+            }
             advance();
             Token property = peek();
             expectType(Token.Type.NAME);
@@ -207,6 +214,11 @@ public final class Parser {
 
     /** Returns the function name if this token (plus maybe the next) starts a supported call. */
     private String twoWordFunction(String lower) {
+        if (lower.equals("list")
+                && tokens.get(index + 1).value().equals("contains")
+                && tokens.get(index + 2).value().equals("(")) {
+            return "list contains";
+        }
         if ((lower.equals("starts") || lower.equals("ends"))
                 && tokens.get(index + 1).value().equalsIgnoreCase("with")
                 && tokens.get(index + 2).value().equals("(")) {
@@ -255,6 +267,30 @@ public final class Parser {
             FeelNode expression = parseOr();
             eat(")");
             return expression;
+        }
+
+        if (at("{")) {
+            advance();
+            java.util.LinkedHashMap<String, FeelNode> entries = new java.util.LinkedHashMap<>();
+            while (!at("}")) {
+                Token key = peek();
+                if (key.type() != Token.Type.NAME && key.type() != Token.Type.STR) {
+                    throw new FeelException("Context key is neither a name nor a string: \"" + key.value() + "\"");
+                }
+                advance();
+                String name = key.type() == Token.Type.STR ? key.value().substring(1, key.value().length() - 1) : key.value();
+                if (entries.containsKey(name)) {
+                    throw new FeelException("Context assigns \"" + name + "\" twice");
+                }
+                eat(":");
+                entries.put(name, parseOr());
+                if (!at(",")) {
+                    break;
+                }
+                advance();
+            }
+            eat("}");
+            return new FeelNode.Context(entries);
         }
 
         if (isKeyword("not")) {

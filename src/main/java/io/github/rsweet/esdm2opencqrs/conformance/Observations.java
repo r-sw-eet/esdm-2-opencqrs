@@ -76,6 +76,20 @@ public final class Observations {
         return value;
     }
 
+    /**
+     * A query answer {@code { items, total }} (proposal 0008): {@code items} compare as a set unless
+     * the query declares {@code sort}, where the order is the answer.
+     */
+    @SuppressWarnings("unchecked")
+    public static Object sortItems(Object value, boolean asSet) {
+        if (asSet && value instanceof Map<?, ?> map && map.get("items") instanceof List<?> && !map.containsKey("hits")) {
+            Map<String, Object> out = new java.util.LinkedHashMap<>((Map<String, Object>) map);
+            out.put("items", sortIfList(map.get("items")));
+            return out;
+        }
+        return value;
+    }
+
     /** Canonical JSON: keys sorted lexicographically, no whitespace. */
     public static String canonical(Object value) {
         StringBuilder out = new StringBuilder();

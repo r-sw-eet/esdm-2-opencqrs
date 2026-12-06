@@ -9,6 +9,9 @@ public record SetCompletionCommand(String id, Boolean completed) implements Comm
         return "/task/" + id;
     }
 
+    // No EXISTS condition: the handler refuses an unknown subject as an illegal transition
+    // from "undefined", the family answer, rather than the framework's 404.
+
     @Override
     public SubjectCondition getSubjectCondition() {
         return SubjectCondition.NONE;

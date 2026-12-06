@@ -14,7 +14,9 @@ public enum Lifecycle {
 
     private static final List<String> CREATE_VERBS = List.of(
             "add", "create", "register", "open", "start", "new", "init", "submit", "draft", "place", "raise", "issue",
-            "request");
+            "request",
+            // "list a company" in a directory creates the listing.
+            "list");
 
     private static final List<String> DELETE_VERBS =
             List.of("delete", "remove", "archive", "close", "cancel", "discard", "withdraw");

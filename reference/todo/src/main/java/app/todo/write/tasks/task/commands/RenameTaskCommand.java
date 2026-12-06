@@ -9,8 +9,9 @@ public record RenameTaskCommand(String id, String title) implements Command {
         return "/task/" + id;
     }
 
-    // No EXISTS condition: the 0001 guard owns the rejection, so an unknown subject is
-    // answered as an illegal transition from "undefined" rather than a 404.
+    // No EXISTS condition: the handler refuses an unknown subject as an illegal transition
+    // from "undefined", the family answer, rather than the framework's 404.
+
     @Override
     public SubjectCondition getSubjectCondition() {
         return SubjectCondition.NONE;

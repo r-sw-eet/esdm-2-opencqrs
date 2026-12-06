@@ -1,31 +1,38 @@
 package app.todo.config;
 
+import app.todo.support.EventSchemas;
+import app.todo.support.Write;
 import com.opencqrs.framework.CqrsFrameworkException;
 import com.opencqrs.framework.serialization.EventData;
 import com.opencqrs.framework.serialization.EventDataMarshaller;
+import com.opencqrs.framework.types.EventTypeResolver;
 import java.util.Map;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
 /**
  * Writes the ESDM family event envelope: {@code data = { payload, nimbusMeta }}. OpenCQRS' own
- * marshaller names the meta key {@code metadata}; the sibling generators all write {@code nimbusMeta},
- * and store interchange depends on that key matching.
+ * marshaller names the meta key {@code metadata}; the sibling generators all write
+ * {@code nimbusMeta}, and store interchange depends on that key matching.
  */
 public class NimbusEventDataMarshaller implements EventDataMarshaller {
 
     private final ObjectMapper objectMapper;
+    private final EventTypeResolver types;
 
-    public NimbusEventDataMarshaller(ObjectMapper objectMapper) {
+    public NimbusEventDataMarshaller(ObjectMapper objectMapper, EventTypeResolver types) {
         this.objectMapper = objectMapper;
+        this.types = types;
     }
 
     @Override
     public <E> Map<String, ?> serialize(EventData<E> data) {
         try {
             Map<?, ?> payload = objectMapper.convertValue(data.payload(), Map.class);
+            // No writer may store an event its own readers would refuse to decode.
+            EventSchemas.check(types.getEventType(data.payload().getClass()), payload);
             Map<?, ?> metaData = objectMapper.convertValue(data.metaData(), Map.class);
-            return Map.of("payload", payload, "nimbusMeta", metaData);
+            return Map.of("payload", payload, Write.META, metaData);
         } catch (JacksonException e) {
             throw new CqrsFrameworkException.NonTransientException("failed to serialize: " + data, e);
         }
@@ -37,7 +44,8 @@ public class NimbusEventDataMarshaller implements EventDataMarshaller {
             NimbusData<E> deserialized = objectMapper.convertValue(
                     json, objectMapper.getTypeFactory().constructParametricType(NimbusData.class, clazz));
             return new EventData<>(
-                    deserialized.nimbusMeta() == null ? Map.of() : deserialized.nimbusMeta(), deserialized.payload());
+                    deserialized.nimbusMeta() == null ? Map.of() : deserialized.nimbusMeta(),
+                    deserialized.payload());
         } catch (JacksonException e) {
             throw new CqrsFrameworkException.NonTransientException("failed to deserialize: " + json, e);
         }

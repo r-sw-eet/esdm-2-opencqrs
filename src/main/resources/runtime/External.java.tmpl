@@ -1,0 +1,254 @@
+package {{pkg}}.support;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/** External systems (proposal 0010): the outbound request with its retry, the inbound token check. */
+public final class External {
+
+    private static final Logger log = LoggerFactory.getLogger(External.class);
+    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+
+    private External() {}
+
+    /** The capability has no call in the wiring files; nothing silently does nothing. */
+    public static class NotWired extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        public NotWired(String message) {
+            super(message);
+        }
+    }
+
+    /** A call that did not pass; transient only when no attempt reached the system: an answer without 2xx counts. */
+    public static class CallFailed extends RuntimeException implements Failure.SelfClassified {
+        private static final long serialVersionUID = 1L;
+
+        private final boolean unreached;
+
+        public CallFailed(String message, boolean unreached) {
+            super(message);
+            this.unreached = unreached;
+        }
+
+        @Override
+        public Failure.Kind kind() {
+            return unreached ? Failure.Kind.TRANSIENT : Failure.Kind.FATAL;
+        }
+    }
+
+    /** A failed call is tried once more by its handler, after this pause, before the failure goes to the rule. */
+    public static final int HANDLER_ROUNDS = 2;
+
+    /** One outbound request waits this long for its answer. */
+    public static final long OUTBOUND_TIMEOUT_MS = 10_000;
+    public static final long HANDLER_ROUND_PAUSE_MS = 1_000;
+
+    public record Auth(String kind, String env, String header) {}
+
+    public record Call(String system, String capability, String method, String url, Auth auth, int times, long backoffMillis) {}
+
+    static String env(String name) {
+        String value = name == null ? null : System.getenv(name);
+        return value == null ? "" : value;
+    }
+
+    /** The base URL: the env var wins over a literal one. */
+    public static String baseUrl(String envName, String literal) {
+        String value = env(envName).isEmpty() ? literal : env(envName);
+        return value.replaceAll("/+$", "");
+    }
+
+    /** The HTTP header that lets the receiver drop a call it already took: the causation of the call. */
+    public static final String IDEMPOTENCY_KEY = "Idempotency-Key";
+
+    /**
+     * The HTTP request with the declared retry; every attempt is one structured log line. The key is the same
+     * on every attempt and after a restart, so a call the receiver took before is not taken twice.
+     */
+    public static int send(Call call, Map<String, Object> body, String idempotencyKey) {
+        String last = "";
+        boolean answered = false;
+        for (int attempt = 1; attempt <= call.times(); attempt++) {
+            int status = 0;
+            try {
+                HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(call.url()))
+                        .timeout(Duration.ofMillis(OUTBOUND_TIMEOUT_MS))
+                        .header("Content-Type", "application/json")
+                        .header(IDEMPOTENCY_KEY, idempotencyKey)
+                        .method(call.method(), HttpRequest.BodyPublishers.ofString(json(body)));
+                Auth auth = call.auth();
+                if (auth != null) {
+                    String secret = env(auth.env());
+                    switch (auth.kind()) {
+                        case "bearer" -> request.header("Authorization", "Bearer " + secret);
+                        case "basic" -> request.header("Authorization", "Basic "
+                                + Base64.getEncoder().encodeToString(secret.getBytes(StandardCharsets.UTF_8)));
+                        default -> request.header(auth.header(), secret);
+                    }
+                }
+                HttpResponse<String> response = HTTP.send(request.build(), HttpResponse.BodyHandlers.ofString());
+                status = response.statusCode();
+                answered = true;
+                log.info("{\"externalCall\":\"{}.{}\",\"attempt\":{},\"status\":{}}", call.system(), call.capability(), attempt, status);
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                last = e.toString();
+                log.info("{\"externalCall\":\"{}.{}\",\"attempt\":{},\"error\":\"{}\"}", call.system(), call.capability(), attempt, last);
+            }
+            if (status >= 200 && status < 300) {
+                return status;
+            }
+            last = last.isEmpty() ? "HTTP " + status : last;
+            if (attempt < call.times()) {
+                sleep(call.backoffMillis() * attempt);
+            }
+        }
+        throw new CallFailed(call.system() + "." + call.capability() + " failed after " + call.times() + " attempt(s): " + last,
+                !answered);
+    }
+
+    /** One effect of a handler: the call, given the idempotency key the handler minted for it. */
+    public interface Effect {
+        int run(String idempotencyKey);
+    }
+
+    /**
+     * Runs a handler's calls after the event is stored, in order, each up to {@link #HANDLER_ROUNDS} rounds; a
+     * failure then goes to the subscription's rule (one run is one attempt). An unwired capability is only logged.
+     */
+    public static void runEffects(String handler, String subscription, String eventId, List<Effect> effects) {
+        for (int index = 0; index < effects.size(); index++) {
+            String key = Reaction.causationId(subscription, eventId, index);
+            for (int round = 1; round <= HANDLER_ROUNDS; round++) {
+                try {
+                    effects.get(index).run(key);
+                    break;
+                } catch (NotWired e) {
+                    log.warn("handler {}: {}", handler, e.getMessage());
+                    break;
+                } catch (RuntimeException e) {
+                    log.warn("handler {}: round {} of {} failed: {}", handler, round, HANDLER_ROUNDS, e.getMessage());
+                    if (round == HANDLER_ROUNDS) {
+                        throw e;
+                    }
+                    sleep(HANDLER_ROUND_PAUSE_MS);
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw e;
+                    }
+                }
+            }
+        }
+    }
+
+    /** hmac: hex SHA-256 of the raw body under the secret ({@code sha256=} prefix accepted); bearer: the secret itself. */
+    public static boolean signatureOk(String kind, String envName, String given, byte[] raw) {
+        return signatureMatches(kind, env(envName), given, raw);
+    }
+
+    public static boolean signatureMatches(String kind, String secret, String given, byte[] raw) {
+        if (secret.isEmpty() || given == null || given.isEmpty()) {
+            return false;
+        }
+        if (kind.equals("bearer")) {
+            return given.startsWith("Bearer ") && same(given.substring(7), secret);
+        }
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            String expected = HexFormat.of().formatHex(mac.doFinal(raw));
+            String value = (given.startsWith("sha256=") ? given.substring(7) : given).trim().toLowerCase(java.util.Locale.ROOT);
+            return same(value, expected);
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** The identity of a webhook call for {@code idempotent: true}: its path and its raw body. */
+    public static String fingerprint(String path, byte[] raw) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            digest.update((path + "\n").getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest.digest(raw));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static boolean same(String a, String b) {
+        return MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static String json(Object value) {
+        if (value == null) {
+            return "null";
+        }
+        if (value instanceof String text) {
+            StringBuilder out = new StringBuilder("\"");
+            for (char c : text.toCharArray()) {
+                switch (c) {
+                    case '"' -> out.append("\\\"");
+                    case '\\' -> out.append("\\\\");
+                    case '\n' -> out.append("\\n");
+                    case '\r' -> out.append("\\r");
+                    case '\t' -> out.append("\\t");
+                    default -> {
+                        if (c < 0x20) {
+                            out.append(String.format("\\u%04x", (int) c));
+                        } else {
+                            out.append(c);
+                        }
+                    }
+                }
+            }
+            return out.append('"').toString();
+        }
+        if (value instanceof Number || value instanceof Boolean) {
+            return String.valueOf(value);
+        }
+        if (value instanceof Map<?, ?> map) {
+            StringBuilder out = new StringBuilder("{");
+            map.forEach((k, v) -> {
+                if (out.length() > 1) {
+                    out.append(',');
+                }
+                out.append(json(String.valueOf(k))).append(':').append(json(v));
+            });
+            return out.append('}').toString();
+        }
+        if (value instanceof Iterable<?> list) {
+            StringBuilder out = new StringBuilder("[");
+            for (Object item : list) {
+                if (out.length() > 1) {
+                    out.append(',');
+                }
+                out.append(json(item));
+            }
+            return out.append(']').toString();
+        }
+        return json(String.valueOf(value));
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}

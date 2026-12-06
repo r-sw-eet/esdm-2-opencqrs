@@ -33,7 +33,7 @@ public final class Feel {
 
     private static final Map<String, Integer> ARITY = Map.of(
             "today", 0, "now", 0, "date", 1, "duration", 1, "starts with", 2, "ends with", 2, "contains", 2,
-            "count", 1, "sum", 1);
+            "count", 1, "sum", 1, "list contains", 2);
 
     private static void arithmetic(FeelNode node, Map<String, String> types, List<String> errors) {
         switch (node) {
@@ -62,10 +62,15 @@ public final class Feel {
             case FeelNode.Not not -> arithmetic(not.expression(), types, errors);
             case FeelNode.Negate negate -> arithmetic(negate.expression(), types, errors);
             case FeelNode.Call call -> call.arguments().forEach(argument -> arithmetic(argument, types, errors));
+            case FeelNode.Filter filter -> {
+                arithmetic(filter.list(), types, errors);
+                arithmetic(filter.condition(), types, errors);
+            }
             case FeelNode.Quantified quantified -> {
                 arithmetic(quantified.collection(), types, errors);
                 arithmetic(quantified.predicate(), types, errors);
             }
+            case FeelNode.Context context -> context.entries().values().forEach(value -> arithmetic(value, types, errors));
             case FeelNode.Conditional conditional -> {
                 arithmetic(conditional.condition(), types, errors);
                 arithmetic(conditional.whenTrue(), types, errors);
@@ -80,11 +85,12 @@ public final class Feel {
     }
 
     private static void operand(FeelNode node, Map<String, String> types, List<String> errors) {
-        if (node instanceof FeelNode.Id id) {
-            String type = types.get(id.name());
-            if (type != null && (type.equals("string") || type.equals("boolean"))) {
-                errors.add("arithmetic on the " + type + " field \"" + id.name() + "\"");
-            }
+        String name = node instanceof FeelNode.Id id ? id.name()
+                : node instanceof FeelNode.Path path && path.target() instanceof FeelNode.Id root ? root.name() + "." + path.property()
+                : null;
+        String type = name == null ? null : types.get(name);
+        if (type != null && (type.equals("string") || type.equals("boolean"))) {
+            errors.add("arithmetic on the " + type + " field \"" + name + "\"");
         }
         if (node instanceof FeelNode.Str || node instanceof FeelNode.Bool) {
             errors.add("arithmetic on a " + (node instanceof FeelNode.Str ? "string" : "boolean") + " literal");
@@ -119,6 +125,11 @@ public final class Feel {
                 bind(quantified.predicate(), inner, errors);
             }
             case FeelNode.Negate negate -> bind(negate.expression(), allowed, errors);
+            case FeelNode.Filter filter -> {
+                // Inside a filter, bare names are properties of the current item: not bound here.
+                bind(filter.list(), allowed, errors);
+            }
+            case FeelNode.Context context -> context.entries().values().forEach(value -> bind(value, allowed, errors));
             case FeelNode.Conditional conditional -> {
                 bind(conditional.condition(), allowed, errors);
                 bind(conditional.whenTrue(), allowed, errors);
@@ -138,6 +149,59 @@ public final class Feel {
                 }
                 call.arguments().forEach(argument -> bind(argument, allowed, errors));
             }
+            default -> {}
+        }
+    }
+
+    /** The properties a rule reads from the root {@code root} ({@code state.x} gives x); filters and quantifiers included. */
+    public static java.util.Set<String> properties(FeelNode node, String root) {
+        java.util.Set<String> found = new java.util.LinkedHashSet<>();
+        collect(node, root, found);
+        return found;
+    }
+
+    private static void collect(FeelNode node, String root, java.util.Set<String> found) {
+        switch (node) {
+            case FeelNode.Path path -> {
+                if (path.target() instanceof FeelNode.Id id && id.name().equals(root)) {
+                    found.add(path.property());
+                } else {
+                    collect(path.target(), root, found);
+                }
+            }
+            case FeelNode.Or or -> {
+                collect(or.left(), root, found);
+                collect(or.right(), root, found);
+            }
+            case FeelNode.And and -> {
+                collect(and.left(), root, found);
+                collect(and.right(), root, found);
+            }
+            case FeelNode.Binary binary -> {
+                collect(binary.left(), root, found);
+                collect(binary.right(), root, found);
+            }
+            case FeelNode.Not not -> collect(not.expression(), root, found);
+            case FeelNode.Negate negate -> collect(negate.expression(), root, found);
+            case FeelNode.Quantified quantified -> {
+                collect(quantified.collection(), root, found);
+                collect(quantified.predicate(), root, found);
+            }
+            case FeelNode.Filter filter -> {
+                collect(filter.list(), root, found);
+                collect(filter.condition(), root, found);
+            }
+            case FeelNode.Context context -> context.entries().values().forEach(value -> collect(value, root, found));
+            case FeelNode.Conditional conditional -> {
+                collect(conditional.condition(), root, found);
+                collect(conditional.whenTrue(), root, found);
+                collect(conditional.whenFalse(), root, found);
+            }
+            case FeelNode.In in -> {
+                collect(in.expression(), root, found);
+                in.list().forEach(item -> collect(item, root, found));
+            }
+            case FeelNode.Call call -> call.arguments().forEach(argument -> collect(argument, root, found));
             default -> {}
         }
     }

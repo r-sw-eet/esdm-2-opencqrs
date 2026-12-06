@@ -1,0 +1,16 @@
+package {{pkg}}.support;
+
+import com.opencqrs.esdb.client.Precondition;
+import java.util.List;
+
+/** The store-side half of a boundary check: the append fails when an event of the instance arrived after the read. */
+public final class BoundaryGuard {
+
+    private BoundaryGuard() {}
+
+    public static Precondition guard(Long after, List<Store.Clause> clauses) {
+        String newer = after == null ? "" : "e.id AS INT > " + after + " AND ";
+        return new Precondition.EventQlQueryIsTrue(new com.opencqrs.esdb.client.eventql.EventQuery(
+                "FROM e IN events WHERE " + newer + Store.selector(clauses) + " PROJECT INTO COUNT() == 0"));
+    }
+}

@@ -7,10 +7,13 @@ import io.github.rsweet.esdm2opencqrs.feel.Feel;
 import io.github.rsweet.esdm2opencqrs.feel.FeelException;
 import io.github.rsweet.esdm2opencqrs.feel.FeelNode;
 import io.github.rsweet.esdm2opencqrs.feel.Mapping;
+import io.github.rsweet.esdm2opencqrs.lint.BoundaryRules;
 import io.github.rsweet.esdm2opencqrs.lint.EsdmLinter;
 import io.github.rsweet.esdm2opencqrs.lint.LintFinding;
 import io.github.rsweet.esdm2opencqrs.lint.LintResult;
+import io.github.rsweet.esdm2opencqrs.lint.StateMachineRules;
 import io.github.rsweet.esdm2opencqrs.model.Aggregate;
+import io.github.rsweet.esdm2opencqrs.model.Boundary;
 import io.github.rsweet.esdm2opencqrs.model.Command;
 import io.github.rsweet.esdm2opencqrs.model.DocumentLoader;
 import io.github.rsweet.esdm2opencqrs.model.Feature;
@@ -19,6 +22,8 @@ import io.github.rsweet.esdm2opencqrs.model.Event;
 import io.github.rsweet.esdm2opencqrs.model.Model;
 import io.github.rsweet.esdm2opencqrs.model.ModelFactory;
 import io.github.rsweet.esdm2opencqrs.model.Policy;
+import io.github.rsweet.esdm2opencqrs.model.ProcessManager;
+import io.github.rsweet.esdm2opencqrs.model.Query;
 import io.github.rsweet.esdm2opencqrs.model.Raw;
 import io.github.rsweet.esdm2opencqrs.model.StateMachine;
 import io.github.rsweet.esdm2opencqrs.model.Yamls;
@@ -56,7 +61,7 @@ public final class GenerateCommand implements Callable<Integer> {
     @CommandLine.Option(names = {"-o", "--out"}, description = "Output directory, relative to the app directory.")
     private String outOption;
 
-    @CommandLine.Option(names = "--skip-lint", description = "Skip the esdm lint gate and the FEEL/GWT gates.")
+    @CommandLine.Option(names = "--skip-lint", description = "Skip the external esdm lint; the generator's own gates always run.")
     private boolean skipLint;
 
     @CommandLine.Option(names = "--strict", description = "Treat lint warnings as errors.")
@@ -86,13 +91,19 @@ public final class GenerateCommand implements Callable<Integer> {
 
         Model model = ModelFactory.create(DocumentLoader.loadDirectory(modelDir));
 
-        if (!skipLint && !validateModelFeel(model)) {
+        if (!validateStateMachines(model, strictLint)) {
             return 1;
         }
-        if (!skipLint && !validateFeatureScenarios(model)) {
+        if (!validateBoundaries(model, strictLint)) {
             return 1;
         }
-        if (!skipLint && !validateReactionMappings(model)) {
+        if (!validateModelFeel(model)) {
+            return 1;
+        }
+        if (!validateFeatureScenarios(model)) {
+            return 1;
+        }
+        if (!validateReactionMappings(model)) {
             return 1;
         }
 
@@ -109,6 +120,10 @@ public final class GenerateCommand implements Callable<Integer> {
 
         // Embed the app's BPMN (if any) so a console Author tab can load it.
         options.put("bpmnSource", readBpmnSource(appDir));
+        Path wiringDir = Files.isDirectory(appDir.resolve("external-systems"))
+                ? appDir.resolve("external-systems")
+                : modelDir.toAbsolutePath().getParent().resolve("external-systems");
+        options.put("wiring", io.github.rsweet.esdm2opencqrs.model.Wiring.load(wiringDir));
 
         GeneratedProject project = adapter.generate(model, options);
         project.writeTo(targetDir);
@@ -199,6 +214,59 @@ public final class GenerateCommand implements Callable<Integer> {
      * Model-aware FEEL gate (proposal 0002): parse every state-machine guard expression and bind its
      * identifiers to real aggregate fields. Complements the structural {@code esdm lint}.
      */
+    /** The 0001 rules on the resolved model; strict turns their warnings into errors. */
+    private static boolean validateStateMachines(Model model, boolean strict) {
+        List<String> errors = new ArrayList<>();
+        List<String> warnings = new ArrayList<>();
+        for (Aggregate aggregate : model.aggregates()) {
+            if (aggregate.stateMachine() == null) {
+                continue;
+            }
+            for (String finding : StateMachineRules.findings(aggregate, aggregate.stateMachine())) {
+                if (finding.startsWith("0001 warning ")) {
+                    warnings.add(finding.substring("0001 warning ".length()));
+                } else {
+                    errors.add(finding.substring("0001 error ".length()));
+                }
+            }
+        }
+        for (String warning : warnings) {
+            if (strict) {
+                errors.add(warning);
+            } else {
+                System.out.println("  warning " + warning);
+            }
+        }
+        if (errors.isEmpty()) {
+            return true;
+        }
+        System.out.println("\nAggregate state machine validation\n");
+        errors.forEach(e -> System.out.println("  error " + e));
+        error("Aggregate state machines are invalid - aborting before generation.");
+        return false;
+    }
+
+    /** The 0007 rules of every FEEL boundary; strict turns their warnings into errors. */
+    private static boolean validateBoundaries(Model model, boolean strict) {
+        List<String> errors = new ArrayList<>();
+        for (Boundary boundary : model.boundaries()) {
+            for (String finding : BoundaryRules.findings(model, boundary)) {
+                if (finding.startsWith("0007 warning ") && !strict) {
+                    System.out.println("  warning " + finding.substring("0007 warning ".length()));
+                } else {
+                    errors.add(finding.substring(finding.indexOf(' ', "0007 ".length()) + 1));
+                }
+            }
+        }
+        if (errors.isEmpty()) {
+            return true;
+        }
+        System.out.println("\nConsistency boundary validation\n");
+        errors.forEach(e -> System.out.println("  error " + e));
+        error("Consistency boundaries are invalid - aborting before generation.");
+        return false;
+    }
+
     private static boolean validateModelFeel(Model model) {
         List<String> errors = new ArrayList<>();
         for (Aggregate aggregate : model.aggregates()) {
@@ -228,6 +296,82 @@ public final class GenerateCommand implements Callable<Integer> {
             }
         }
 
+        for (Boundary boundary : model.boundaries()) {
+            if (!boundary.feel()) {
+                continue;
+            }
+            List<String> roots = new ArrayList<>(List.of("events"));
+            boundary.keys().forEach(key -> roots.add(key.name()));
+            Map<String, String> keyTypes = BoundaryRules.keyTypes(model, boundary);
+            for (Query.NamedRule invariant : boundary.invariants()) {
+                checkRule(errors, boundary.name() + " invariant " + invariant.name(), invariant.rule(), roots, keyTypes, null, null);
+            }
+        }
+        for (ProcessManager manager : model.processManagers()) {
+            if (!manager.feel()) {
+                continue;
+            }
+            Map<String, Field> state = new LinkedHashMap<>();
+            manager.state().fields().forEach(field -> state.put(field.name(), field));
+            Map<String, String> types = new LinkedHashMap<>();
+            state.forEach((name, field) -> types.put("state." + name, field.jsonType()));
+            for (Query.NamedRule end : manager.endsWhen()) {
+                checkRule(errors, manager.name() + " endsWhen " + end.name(), end.rule(), List.of("state"), types, "state",
+                        state.keySet());
+            }
+            for (ProcessManager.Reaction reaction : manager.reactions()) {
+                Event handled = null;
+                if (reaction.when() != null) {
+                    Aggregate aggregate = model.aggregate(reaction.when().boundedContext(), reaction.when().aggregate());
+                    handled = aggregate == null ? null : aggregate.event(reaction.when().event());
+                }
+                Map<String, String> reactionTypes = new LinkedHashMap<>(types);
+                java.util.Set<String> eventFields = new java.util.LinkedHashSet<>();
+                if (handled != null) {
+                    handled.data().fields().forEach(field -> {
+                        reactionTypes.put("event." + field.name(), field.jsonType());
+                        eventFields.add(field.name());
+                    });
+                }
+                List<String> roots = handled == null ? List.of("state") : List.of("state", "event");
+                String where = manager.name() + " reaction on " + (reaction.timer() != null ? "timer " + reaction.timer()
+                        : reaction.when() == null ? "?" : reaction.when().event());
+                Map<String, Object> rule;
+                try {
+                    rule = io.github.rsweet.esdm2opencqrs.feel.ContextLiteral.parse(reaction.rule());
+                } catch (FeelException e) {
+                    errors.add(where + ": " + e.getMessage());
+                    continue;
+                }
+                for (FeelNode value : feelValues(rule)) {
+                    for (String bindError : Feel.validate(value, roots, reactionTypes)) {
+                        errors.add(where + ": " + bindError);
+                    }
+                    for (String property : Feel.properties(value, "state")) {
+                        if (!state.containsKey(property)) {
+                            errors.add(where + ": no state property \"" + property + "\"");
+                        }
+                    }
+                    if (handled != null) {
+                        for (String property : Feel.properties(value, "event")) {
+                            if (!eventFields.contains(property)) {
+                                errors.add(where + ": \"" + handled.name() + "\" has no \"" + property + "\"");
+                            }
+                        }
+                    }
+                }
+            }
+            for (ProcessManager.Timer timer : manager.timers()) {
+                if (timer.at() == null) {
+                    continue;
+                }
+                Field field = state.get(timer.at());
+                if (field == null || !"string".equals(field.jsonType()) || !"date-time".equals(field.format())) {
+                    errors.add(manager.name() + " timer " + timer.name() + " reads \"" + timer.at() + "\", not a date-time string");
+                }
+            }
+        }
+
         if (errors.isEmpty()) {
             return true;
         }
@@ -236,6 +380,39 @@ public final class GenerateCommand implements Callable<Integer> {
         errors.forEach(e -> System.out.println("  error " + e));
         error("FEEL guard expressions are invalid - aborting before generation.");
         return false;
+    }
+
+    // Every FEEL value of a reaction rule (condition, set and emit values, nested), in order.
+    private static List<FeelNode> feelValues(Object value) {
+        List<FeelNode> found = new ArrayList<>();
+        if (value instanceof FeelNode node) {
+            found.add(node);
+        } else if (value instanceof Map<?, ?> map) {
+            map.values().forEach(inner -> found.addAll(feelValues(inner)));
+        } else if (value instanceof List<?> list) {
+            list.forEach(inner -> found.addAll(feelValues(inner)));
+        }
+        return found;
+    }
+
+    // Binds a rule's roots, the properties it reads from {@code root}, and its arithmetic over declared types.
+    private static void checkRule(List<String> errors, String where, String rule, List<String> roots, Map<String, String> types,
+            String root, java.util.Set<String> properties) {
+        try {
+            FeelNode ast = Feel.parse(rule);
+            for (String bindError : Feel.validate(ast, roots, types)) {
+                errors.add(where + " \"" + rule + "\": " + bindError);
+            }
+            if (root != null) {
+                for (String property : Feel.properties(ast, root)) {
+                    if (!properties.contains(property)) {
+                        errors.add(where + " \"" + rule + "\": no " + root + " property \"" + property + "\"");
+                    }
+                }
+            }
+        } catch (FeelException e) {
+            errors.add(where + " \"" + rule + "\": " + e.getMessage());
+        }
     }
 
     /**
@@ -327,7 +504,9 @@ public final class GenerateCommand implements Callable<Integer> {
 
             List<String> bindable =
                     new ArrayList<>(event.data().fields().stream().map(Field::name).toList());
-            errors.addAll(Mapping.validate(mapping, bindable).stream()
+            Map<String, String> types = new LinkedHashMap<>();
+            event.data().fields().forEach(field -> types.put(field.name(), field.jsonType()));
+            errors.addAll(Mapping.validate(mapping, bindable, types).stream()
                     .map(error -> policy.name() + ": " + error)
                     .toList());
         }

@@ -57,6 +57,10 @@ public final class FeelJava {
                     + compileNode(conditional.whenTrue(), basePackage, receiver, local) + " : "
                     + compileNode(conditional.whenFalse(), basePackage, receiver, local) + ")";
             case FeelNode.Call call -> call(call, basePackage, receiver, local);
+            case FeelNode.Filter ignored ->
+                throw new IllegalStateException("a list filter is not supported in a guard");
+            case FeelNode.Context ignored ->
+                throw new IllegalStateException("a context literal is not supported in a guard");
         };
     }
 
@@ -120,6 +124,8 @@ public final class FeelJava {
             case "contains" -> guards + "contains(" + arguments.get(0) + ", " + arguments.get(1) + ")";
             case "count" -> guards + "count(" + arguments.get(0) + ")";
             case "sum" -> guards + "sum(" + arguments.get(0) + ")";
+            case "list contains" -> "((java.util.Collection<?>) " + arguments.get(0) + ").stream().anyMatch(item -> "
+                    + guards + "equal(item, " + arguments.get(1) + "))";
             default -> throw new IllegalStateException("unsupported function " + call.function());
         };
     }

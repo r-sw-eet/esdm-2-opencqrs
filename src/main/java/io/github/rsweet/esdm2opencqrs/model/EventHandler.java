@@ -1,0 +1,9 @@
+package io.github.rsweet.esdm2opencqrs.model;
+
+import java.util.List;
+
+/** An ESDM {@code event-handler} with its side effects (proposal 0010 binds {@code external-call}). */
+public record EventHandler(String name, List<ProcessManager.EventRef> handles, List<SideEffect> sideEffects) {
+
+    public record SideEffect(String type, String externalSystem, String rule) {}
+}

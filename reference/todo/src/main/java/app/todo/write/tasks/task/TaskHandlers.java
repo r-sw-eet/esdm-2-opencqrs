@@ -1,89 +1,101 @@
 package app.todo.write.tasks.task;
 
-import app.todo.support.IllegalTransitionException;
 import app.todo.write.tasks.task.commands.AddTaskCommand;
-import app.todo.write.tasks.task.commands.DeleteTaskCommand;
 import app.todo.write.tasks.task.commands.RenameTaskCommand;
 import app.todo.write.tasks.task.commands.SetCompletionCommand;
+import app.todo.write.tasks.task.commands.DeleteTaskCommand;
 import app.todo.write.tasks.task.events.TaskAddedEvent;
+import app.todo.write.tasks.task.events.TaskRenamedEvent;
 import app.todo.write.tasks.task.events.TaskCompletionChangedEvent;
 import app.todo.write.tasks.task.events.TaskDeletedEvent;
-import app.todo.write.tasks.task.events.TaskRenamedEvent;
+import app.todo.support.IllegalTransitionException;
 import com.opencqrs.framework.command.CommandEventPublisher;
 import com.opencqrs.framework.command.CommandHandlerConfiguration;
 import com.opencqrs.framework.command.CommandHandling;
 import com.opencqrs.framework.command.StateRebuilding;
 import java.util.Map;
-import java.util.Set;
 
 /** Decide (command handling) and evolve (state rebuilding) for the {@code task} aggregate. */
 @CommandHandlerConfiguration
 public class TaskHandlers {
 
     @CommandHandling
-    public String addTask(
+    public String decideAddTask(
             AddTaskCommand command, Map<String, ?> metaData, CommandEventPublisher<TaskState> publisher) {
         publisher.publish(new TaskAddedEvent(command.id(), command.title()), metaData);
         return command.id();
     }
 
     @CommandHandling
-    public String renameTask(
-            TaskState state,
-            RenameTaskCommand command,
-            Map<String, ?> metaData,
-            CommandEventPublisher<TaskState> publisher) {
-        admit("rename-task", state, Set.of("open"));
+    public String decideRenameTask(
+            TaskState state, RenameTaskCommand command, Map<String, ?> metaData, CommandEventPublisher<TaskState> publisher) {
+        admit("rename-task", state, java.util.Set.of("open"));
         publisher.publish(new TaskRenamedEvent(command.id(), command.title()), metaData);
         return command.id();
     }
 
     @CommandHandling
-    public String setCompletion(
-            TaskState state,
-            SetCompletionCommand command,
-            Map<String, ?> metaData,
-            CommandEventPublisher<TaskState> publisher) {
-        admit("set-completion", state, Set.of("open"));
+    public String decideSetCompletion(
+            TaskState state, SetCompletionCommand command, Map<String, ?> metaData, CommandEventPublisher<TaskState> publisher) {
+        admit("set-completion", state, java.util.Set.of("open"));
         publisher.publish(new TaskCompletionChangedEvent(command.id(), command.completed()), metaData);
         return command.id();
     }
 
     @CommandHandling
-    public String deleteTask(
-            TaskState state,
-            DeleteTaskCommand command,
-            Map<String, ?> metaData,
-            CommandEventPublisher<TaskState> publisher) {
-        admit("delete-task", state, Set.of("open"));
+    public String decideDeleteTask(
+            TaskState state, DeleteTaskCommand command, Map<String, ?> metaData, CommandEventPublisher<TaskState> publisher) {
+        admit("delete-task", state, java.util.Set.of("open"));
         publisher.publish(new TaskDeletedEvent(command.id(), state.title()), metaData);
         return command.id();
     }
 
     @StateRebuilding
-    public TaskState onTaskAdded(TaskAddedEvent event, TaskState state) {
+    public TaskState evolve(TaskAddedEvent event, TaskState state) {
         return new TaskState(event.id(), event.title(), false, "open");
     }
 
     @StateRebuilding
-    public TaskState onTaskRenamed(TaskRenamedEvent event, TaskState state) {
-        return new TaskState(state.id(), event.title(), state.completed(), state.status());
+    public TaskState evolve(TaskRenamedEvent event, TaskState state) {
+        return new TaskState(event.id(), event.title(), state.completed(), state.status());
     }
 
     @StateRebuilding
-    public TaskState onTaskCompletionChanged(TaskCompletionChangedEvent event, TaskState state) {
-        return new TaskState(state.id(), state.title(), event.completed(), state.status());
+    public TaskState evolve(TaskCompletionChangedEvent event, TaskState state) {
+        return new TaskState(event.id(), state.title(), event.completed(), state.status());
     }
 
     @StateRebuilding
-    public TaskState onTaskDeleted(TaskDeletedEvent event, TaskState state) {
-        return new TaskState(state.id(), state.title(), state.completed(), "deleted");
+    public TaskState evolve(TaskDeletedEvent event, TaskState state) {
+        return new TaskState(event.id(), event.title(), state.completed(), "deleted");
     }
 
-    private static void admit(String command, TaskState state, Set<String> from) {
+    /** The state the subject's events fold into, oldest first; null before the first. */
+    public TaskState fold(java.util.List<?> events) {
+        TaskState state = null;
+        for (Object event : events) {
+            state = switch (event) {
+                case TaskAddedEvent e -> evolve(e, state);
+                case TaskRenamedEvent e -> evolve(e, state);
+                case TaskCompletionChangedEvent e -> evolve(e, state);
+                case TaskDeletedEvent e -> evolve(e, state);
+                default -> state;
+            };
+        }
+        return state;
+    }
+
+    /** The subject every event of one instance is stored under. */
+    public static String subject(Object id) {
+        return "/task/" + id;
+    }
+
+    /** The states a command is admitted from; any other refuses it as an illegal transition. */
+    public static void admit(String command, TaskState state, java.util.Set<String> from) {
         String status = state == null || state.status() == null ? "undefined" : state.status();
         if (!from.contains(status)) {
             throw new IllegalTransitionException(command, status);
         }
     }
+
 }

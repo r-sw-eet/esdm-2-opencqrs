@@ -47,7 +47,7 @@ class ReactionMappingTest {
                 .get("src/main/java/app/manufacturing/policies/DraftQuoteOnRequestPolicy.java");
 
         assertThat(reaction)
-                .contains("new DraftQuoteCommand(UUID.randomUUID().toString(), event.id(), "
+                .contains("new DraftQuoteCommand(Reaction.mintedId(Reaction.causationId(ID, raw.id(), 0)), event.id(), "
                         + "event.product(), event.customerName(), event.quantity(), event.tags())");
     }
 

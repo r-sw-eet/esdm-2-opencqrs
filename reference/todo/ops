@@ -1,0 +1,15 @@
+#!/bin/sh
+if [ "$1" = "status" ] && [ "$2" = "--alive" ]; then
+  if ! beat=$(stat -c %Y "${OPS_HEARTBEAT:-/tmp/esdm-worker.alive}" 2>/dev/null); then
+    echo '{"alive":false,"beat":null}'
+    exit 1
+  fi
+  at=$(date -u -d "@$beat" +%Y-%m-%dT%H:%M:%SZ)
+  if [ $(( $(date +%s) - beat )) -lt 30 ]; then
+    echo '{"alive":true,"beat":"'"$at"'"}'
+    exit 0
+  fi
+  echo '{"alive":false,"beat":"'"$at"'"}'
+  exit 1
+fi
+exec java -jar /app/app.jar ops "$@"

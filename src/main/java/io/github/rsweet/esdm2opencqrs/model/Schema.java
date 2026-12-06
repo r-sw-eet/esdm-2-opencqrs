@@ -43,7 +43,8 @@ public record Schema(List<Field> fields) {
                 definition.containsKey("default"),
                 false,
                 nested,
-                element);
+                element,
+                Raw.stringOrNull(definition.get("format")));
     }
 
     public static Schema empty() {

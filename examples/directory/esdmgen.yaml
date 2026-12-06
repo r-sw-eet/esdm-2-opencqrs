@@ -1,0 +1,6 @@
+target: opencqrs-eventsourcingdb
+model: model
+out: generated
+options:
+  appName: directory
+  basePackage: app.directory

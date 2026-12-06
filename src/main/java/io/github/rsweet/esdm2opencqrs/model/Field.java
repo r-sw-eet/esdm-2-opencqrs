@@ -18,14 +18,20 @@ public record Field(
         boolean hasDefault,
         boolean identity,
         List<Field> nested,
-        Field element) {
+        Field element,
+        String format) {
 
     public Field(String name, String jsonType, boolean required, Object defaultValue, boolean hasDefault, boolean identity) {
-        this(name, jsonType, required, defaultValue, hasDefault, identity, List.of(), null);
+        this(name, jsonType, required, defaultValue, hasDefault, identity, List.of(), null, null);
     }
 
     public Field withIdentity(boolean isIdentity) {
-        return new Field(name, jsonType, required, defaultValue, hasDefault, isIdentity, nested, element);
+        return new Field(name, jsonType, required, defaultValue, hasDefault, isIdentity, nested, element, format);
+    }
+
+    /** A {@code date} or {@code date-time} string, which sorts by its own characters (proposal 0008). */
+    public boolean isTemporal() {
+        return "date".equals(format) || "date-time".equals(format);
     }
 
     /** The field reached by {@code a.b}, or null when this field has no such property. */

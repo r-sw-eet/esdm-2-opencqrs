@@ -62,13 +62,30 @@ final class PostgresBootstrap {
                             <artifactId>spring-boot-starter-data-mongodb</artifactId>
                         </dependency>
                         <dependency>
+                            <groupId>io.opentelemetry</groupId>
+                            <artifactId>opentelemetry-sdk</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.opentelemetry</groupId>
+                            <artifactId>opentelemetry-exporter-otlp</artifactId>
+                            <exclusions>
+                                <exclusion>
+                                    <groupId>io.opentelemetry</groupId>
+                                    <artifactId>opentelemetry-exporter-sender-okhttp</artifactId>
+                                </exclusion>
+                            </exclusions>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.opentelemetry</groupId>
+                            <artifactId>opentelemetry-exporter-sender-jdk</artifactId>
+                        </dependency>
+                        <dependency>
                             <groupId>org.springframework.boot</groupId>
                             <artifactId>spring-boot-starter-jdbc</artifactId>
                         </dependency>
                         <dependency>
                             <groupId>org.postgresql</groupId>
                             <artifactId>postgresql</artifactId>
-                            <scope>runtime</scope>
                         </dependency>
 
                         <dependency>
@@ -136,6 +153,9 @@ final class PostgresBootstrap {
                 FROM eclipse-temurin:21-jre
                 WORKDIR /app
                 COPY --from=build /build/target/{{app}}-{{version}}.jar app.jar
+                # The repair CLI of the worker role: ops status [--alive], retry, skip, retry-instance, skip-instance.
+                COPY ops /usr/local/bin/ops
+                RUN chmod 0755 /usr/local/bin/ops
                 EXPOSE 8080
                 ENTRYPOINT ["java", "-jar", "/app/app.jar"]
                 """
@@ -145,10 +165,10 @@ final class PostgresBootstrap {
 
     static String compose() {
         return """
-                # Generated stack: postgres (event store), mongo (read models),
-                # api (Spring Boot HTTP + in-process OpenCQRS projections).
+                # Generated stack: eventstore (PostgreSQL), readstore (MongoDB read models),
+                # api (HTTP: commands, queries, health, dev) and worker (subscriptions), one image in two roles.
                 services:
-                  postgres:
+                  eventstore:
                     image: postgres:17
                     environment:
                       POSTGRES_DB: app
@@ -158,32 +178,24 @@ final class PostgresBootstrap {
                       - "5433:5432"
                     volumes:
                       - postgres-data:/var/lib/postgresql/data
+                    restart: unless-stopped
+                    # The app opens its pool at boot, so it waits for a server on TCP.
+                    healthcheck:
+                      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U app -d app"]
+                      # every second while it starts, every 30 s once it answers (Docker Engine 25 or later)
+                      interval: 30s
+                      timeout: 5s
+                      retries: 3
+                      start_period: 120s
+                      start_interval: 1s
 
-                  mongo:
-                    image: mongo:7
-                    ports:
-                      - "27018:27017"
-                    volumes:
-                      - mongo-data:/data/db
-
-                  api:
-                    build: .
-                    environment:
-                      HTTP_PORT: "8080"
-                      MONGO_DB: app
-                      MONGO_URL: "mongodb://mongo:27017"
-                      POSTGRES_URL: "jdbc:postgresql://postgres:5432/app"
-                      POSTGRES_USER: app
-                      POSTGRES_PASSWORD: app
-                    depends_on:
-                      - postgres
-                      - mongo
-                    ports:
-                      - "8080:8080"
-
-                # Domain console: this stack serves the 0004 dev contract (/_dev/*) - point the
-                # esdm-vue-reader viewer at http://localhost:8080 for commands / read models / events.
-
+                """
+                + Bootstrap.readStoreService()
+                + Bootstrap.appServices("eventstore", java.util.List.of(
+                        "POSTGRES_URL: \"jdbc:postgresql://eventstore:5432/app\"",
+                        "POSTGRES_USER: app",
+                        "POSTGRES_PASSWORD: app"))
+                + """
                 volumes:
                   postgres-data:
                   mongo-data:
@@ -195,9 +207,9 @@ final class PostgresBootstrap {
                 HTTP_PORT=8080
 
                 MONGO_DB=app
-                MONGO_URL=mongodb://mongo:27017
+                MONGO_URL=mongodb://readstore:27017
 
-                POSTGRES_URL=jdbc:postgresql://postgres:5432/app
+                POSTGRES_URL=jdbc:postgresql://eventstore:5432/app
                 POSTGRES_USER=app
                 POSTGRES_PASSWORD=app
                 """;
@@ -209,19 +221,18 @@ final class PostgresBootstrap {
 
                 server.port=${HTTP_PORT:8080}
 
+                # A reaction's command carries what caused it into its own events (support/Write reads it back).
+                opencqrs.metadata.propagation.keys=causation
+
                 spring.datasource.url=${POSTGRES_URL:jdbc:postgresql://localhost:5432/app}
                 spring.datasource.username=${POSTGRES_USER:app}
                 spring.datasource.password=${POSTGRES_PASSWORD:app}
-                spring.sql.init.mode=always
+                # The event table is created by support/Store.prepare at boot, under a lock both roles share.
+                spring.sql.init.mode=never
 
                 # Spring Boot 4 moved these off spring.data.mongodb.* (deprecated at error level).
                 spring.mongodb.uri=${MONGO_URL:mongodb://localhost:27017}
                 spring.mongodb.database=${MONGO_DB:app}
-
-                # Durable projection progress in Mongo, so a restart resumes instead of replaying.
-                opencqrs.event-handling.standard.progress.tracker-ref=mongoProgressTracker
-                opencqrs.event-handling.standard.fetch.subject=/
-                opencqrs.event-handling.standard.fetch.recursive=true
                 """
                 .replace("{{app}}", appName);
     }
@@ -245,6 +256,68 @@ final class PostgresBootstrap {
 
                 CREATE INDEX IF NOT EXISTS eventstore_subject_idx ON eventstore (subject, id);
                 CREATE INDEX IF NOT EXISTS eventstore_subject_prefix_idx ON eventstore (subject text_pattern_ops);
+
+                -- One append: its preconditions, then its events, each on the next playhead of its subject.
+                -- A precondition that does not hold raises P0409, which the client answers as a conflict.
+                CREATE OR REPLACE FUNCTION eventstore_append(preconditions JSONB, events JSONB) RETURNS JSONB AS $$
+                DECLARE
+                    pre JSONB;
+                    ev JSONB;
+                    written JSONB := '[]'::jsonb;
+                    next_playhead BIGINT;
+                    row_id BIGINT;
+                    row_at TIMESTAMPTZ;
+                BEGIN
+                    FOR pre IN SELECT * FROM jsonb_array_elements(preconditions) LOOP
+                        IF pre->>'kind' = 'pristine'
+                                AND EXISTS (SELECT 1 FROM eventstore WHERE subject = pre->>'subject') THEN
+                            RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'subject is not pristine: ' || (pre->>'subject');
+                        ELSIF pre->>'kind' = 'populated'
+                                AND NOT EXISTS (SELECT 1 FROM eventstore WHERE subject = pre->>'subject') THEN
+                            RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'subject is not populated: ' || (pre->>'subject');
+                        ELSIF pre->>'kind' = 'on-event'
+                                AND (SELECT max(id) FROM eventstore WHERE subject = pre->>'subject')::text
+                                    IS DISTINCT FROM pre->>'eventId' THEN
+                            RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'subject moved on: ' || (pre->>'subject');
+                        ELSIF pre->>'kind' = 'guard' AND EXISTS (
+                                SELECT 1 FROM eventstore e, jsonb_array_elements(pre->'clauses') c
+                                WHERE e.id > COALESCE((pre->>'after')::bigint, 0) AND e.type = c->>'type'
+                                    AND NOT EXISTS (SELECT 1 FROM jsonb_each(c->'fields') f
+                                        WHERE (e.data->'payload'->f.key) IS DISTINCT FROM f.value)) THEN
+                            RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'an event of the boundary arrived since it was read';
+                        END IF;
+                    END LOOP;
+                    FOR ev IN SELECT * FROM jsonb_array_elements(events) LOOP
+                        SELECT COALESCE(max(playhead), 0) + 1 INTO next_playhead FROM eventstore WHERE subject = ev->>'subject';
+                        INSERT INTO eventstore (source, subject, type, spec_version, data, playhead)
+                            VALUES (ev->>'source', ev->>'subject', ev->>'type', '1.0', ev->'data', next_playhead)
+                            RETURNING id, recorded_on INTO row_id, row_at;
+                        written := written || jsonb_build_array(jsonb_build_object('id', row_id,
+                            'recordedOn', to_char(row_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')));
+                    END LOOP;
+                    RETURN written;
+                END $$ LANGUAGE plpgsql;
+
+                -- Group commit: the appends that queued while the last commit ran share one transaction and one
+                -- call. Each runs in its own subtransaction, so a refused one leaves the others in. Ids are taken
+                -- under the store-wide lock, so they commit in order and a feed never passes a late one.
+                CREATE OR REPLACE FUNCTION eventstore_append_batch(items JSONB, lock_key BIGINT) RETURNS JSONB AS $$
+                DECLARE
+                    item JSONB;
+                    results JSONB := '[]'::jsonb;
+                BEGIN
+                    PERFORM pg_advisory_xact_lock(lock_key);
+                    FOR item IN SELECT * FROM jsonb_array_elements(items) LOOP
+                        BEGIN
+                            results := results || jsonb_build_array(jsonb_build_object('events',
+                                eventstore_append(item->'preconditions', item->'events')));
+                        EXCEPTION WHEN OTHERS THEN
+                            results := results || jsonb_build_array(jsonb_build_object('state', SQLSTATE, 'message', SQLERRM));
+                        END;
+                    END LOOP;
+                    PERFORM pg_notify('eventstore', '');
+                    RETURN results;
+                END $$ LANGUAGE plpgsql;
                 """;
     }
 
@@ -253,9 +326,11 @@ final class PostgresBootstrap {
                 package {{pkg}}.config;
 
                 import {{pkg}}.store.PostgresEventStoreClient;
+                import {{pkg}}.support.Store;
                 import com.opencqrs.esdb.client.EventStoreClient;
                 import java.time.Duration;
                 import javax.sql.DataSource;
+                import org.springframework.beans.factory.annotation.Value;
                 import org.springframework.context.annotation.Bean;
                 import org.springframework.context.annotation.Configuration;
                 import tools.jackson.databind.ObjectMapper;
@@ -267,9 +342,24 @@ final class PostgresBootstrap {
                 @Configuration
                 public class EventStoreConfiguration {
 
+                    /** The command pool, built by the runtime with its connect and read deadlines. */
+                    @Bean
+                    public DataSource dataSource(@Value("${spring.datasource.url}") String url,
+                            @Value("${spring.datasource.username}") String user, @Value("${spring.datasource.password}") String password) {
+                        return Store.commandPool(url, user, password);
+                    }
+
                     @Bean
                     public EventStoreClient eventStoreClient(DataSource dataSource, ObjectMapper objectMapper) {
                         return new PostgresEventStoreClient(dataSource, objectMapper, Duration.ofMillis(250));
+                    }
+
+                    /** The event store port the subscriptions, the boundaries and the health route read through. */
+                    @Bean
+                    public Store store(DataSource dataSource, ObjectMapper objectMapper,
+                            @Value("${spring.datasource.url}") String url, @Value("${spring.datasource.username}") String user,
+                            @Value("${spring.datasource.password}") String password) {
+                        return new Store(dataSource, Store.feedPool(url, user, password), objectMapper);
                     }
                 }
                 """
@@ -292,14 +382,23 @@ final class PostgresBootstrap {
                 import java.sql.SQLException;
                 import java.sql.Timestamp;
                 import java.time.Duration;
+                import java.util.ArrayDeque;
                 import java.util.ArrayList;
+                import java.util.LinkedHashMap;
                 import java.util.LinkedHashSet;
                 import java.util.List;
                 import java.util.Map;
                 import java.util.Set;
+                import java.util.concurrent.CompletableFuture;
+                import java.util.concurrent.ExecutionException;
+                import java.util.concurrent.TimeUnit;
+                import java.util.concurrent.TimeoutException;
                 import java.util.function.Consumer;
                 import javax.sql.DataSource;
                 import tools.jackson.databind.ObjectMapper;
+                import {{pkg}}.support.Failure;
+                import {{pkg}}.support.Store;
+                import {{pkg}}.support.Telemetry;
 
                 /**
                  * An {@link EventStoreClient} over a single PostgreSQL table, so the app can run on Postgres
@@ -316,10 +415,15 @@ final class PostgresBootstrap {
                             "id, source, subject, type, spec_version, data, playhead, recorded_on";
                     private static final String CONTENT_TYPE = "application/json";
                     private static final String UNIQUE_VIOLATION = "23505";
+                    // The state eventstore_append raises for a precondition that does not hold.
+                    private static final String PRECONDITION_FAILED = "P0409";
+                    private static final long APPEND_LOCK = 4711;
 
                     private final DataSource dataSource;
                     private final ObjectMapper objectMapper;
                     private final Duration pollInterval;
+                    private final Object appended = new Object();
+                    private long appends;
 
                     public PostgresEventStoreClient(DataSource dataSource, ObjectMapper objectMapper, Duration pollInterval) {
                         this.dataSource = dataSource;
@@ -327,34 +431,209 @@ final class PostgresBootstrap {
                         this.pollInterval = pollInterval;
                     }
 
+                    /**
+                     * Group commit (blueprint AppendQueue): an append waits in this queue, a drain takes up to
+                     * {@link Store#APPEND_BATCH} of them into one transaction and one call of
+                     * {@code eventstore_append_batch}, each in its own subtransaction, and the next drain starts when
+                     * that one committed. The whole append is bounded by {@link Store#WRITE_DEADLINE_MS}.
+                     */
                     @Override
+                    @SuppressWarnings("unchecked")
                     public List<Event> write(List<EventCandidate> eventCandidates, List<Precondition> preconditions) {
-                        try (Connection connection = dataSource.getConnection()) {
-                            connection.setAutoCommit(false);
-                            try {
-                                for (Precondition precondition : preconditions) {
-                                    verify(connection, precondition);
+                        Map<String, Object> item = item(eventCandidates, preconditions);
+                        List<Integer> sizes = new ArrayList<>();
+                        for (Object event : (List<Object>) item.get("events")) {
+                            sizes.add(objectMapper.writeValueAsBytes(event).length);
+                        }
+                        return Telemetry.write(Telemetry.POSTGRESQL, sizes, () -> enqueue(item, eventCandidates), written -> false);
+                    }
+
+                    private List<Event> enqueue(Map<String, Object> item, List<EventCandidate> eventCandidates) {
+                        Pending pending = new Pending(item, eventCandidates, new CompletableFuture<>());
+                        boolean start;
+                        synchronized (queue) {
+                            queue.add(pending);
+                            start = !draining;
+                            draining = true;
+                        }
+                        if (start) {
+                            DRAINS.execute(this::drain);
+                        }
+                        try {
+                            return pending.result().get(Store.WRITE_DEADLINE_MS, TimeUnit.MILLISECONDS);
+                        } catch (TimeoutException late) {
+                            pending.result().cancel(false);
+                            throw new ClientException.TransportException(
+                                    "the event store did not take the append within " + Store.WRITE_DEADLINE_MS / 1_000 + " s", late);
+                        } catch (InterruptedException e) {
+                            pending.result().cancel(false);
+                            Thread.currentThread().interrupt();
+                            throw new ClientException.InterruptedException("append interrupted", e);
+                        } catch (ExecutionException e) {
+                            if (e.getCause() instanceof RuntimeException failure) {
+                                throw failure;
+                            }
+                            throw new IllegalStateException(e.getCause());
+                        }
+                    }
+
+                    private record Pending(Map<String, Object> item, List<EventCandidate> candidates, CompletableFuture<List<Event>> result) {}
+
+                    private static final java.util.concurrent.ExecutorService DRAINS =
+                            java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+
+                    private final ArrayDeque<Pending> queue = new ArrayDeque<>();
+                    private boolean draining;
+
+                    // One batch in flight: the drain runs until the queue is empty, then the next append starts a new one.
+                    private void drain() {
+                        while (true) {
+                            List<Pending> batch = new ArrayList<>();
+                            synchronized (queue) {
+                                while (batch.size() < Store.APPEND_BATCH && !queue.isEmpty()) {
+                                    Pending next = queue.poll();
+                                    if (!next.result().isDone()) {
+                                        batch.add(next);
+                                    }
                                 }
-                                List<Event> written = new ArrayList<>(eventCandidates.size());
-                                for (EventCandidate candidate : eventCandidates) {
-                                    written.add(append(connection, candidate));
+                                if (batch.isEmpty() && queue.isEmpty()) {
+                                    draining = false;
+                                    return;
+                                }
+                            }
+                            if (!batch.isEmpty()) {
+                                commit(batch);
+                            }
+                        }
+                    }
+
+                    @SuppressWarnings("unchecked")
+                    private void commit(List<Pending> batch) {
+                        List<Object> items = new ArrayList<>();
+                        for (Pending pending : batch) {
+                            items.add(pending.item());
+                        }
+                        List<Object> results;
+                        try (Connection connection = dataSource.getConnection()) {
+                            try {
+                                connection.setNetworkTimeout(Runnable::run, (int) Store.WRITE_DEADLINE_MS);
+                                connection.setAutoCommit(false);
+                                try (PreparedStatement statement =
+                                        connection.prepareStatement("SELECT eventstore_append_batch(?::jsonb, ?)")) {
+                                    statement.setString(1, objectMapper.writeValueAsString(items));
+                                    statement.setLong(2, APPEND_LOCK);
+                                    try (ResultSet rows = statement.executeQuery()) {
+                                        rows.next();
+                                        results = objectMapper.readValue(rows.getString(1), List.class);
+                                    }
                                 }
                                 connection.commit();
-                                return written;
                             } catch (SQLException e) {
-                                connection.rollback();
-                                // Losing the race on (subject, playhead) is exactly a concurrency conflict.
-                                if (UNIQUE_VIOLATION.equals(e.getSQLState())) {
-                                    throw violated("concurrent append to the same subject");
-                                }
-                                throw new ClientException.TransportException("failed to append events", e);
-                            } catch (RuntimeException e) {
-                                connection.rollback();
-                                throw e;
+                                rollback(connection);
+                                fail(batch, failed("failed to append events", e));
+                                return;
                             }
                         } catch (SQLException e) {
-                            throw new ClientException.TransportException("failed to obtain a connection", e);
+                            fail(batch, failed("failed to obtain a connection", e));
+                            return;
+                        } catch (RuntimeException e) {
+                            fail(batch, e);
+                            return;
                         }
+                        signalAppend();
+                        for (int i = 0; i < batch.size(); i++) {
+                            Pending pending = batch.get(i);
+                            Map<String, Object> result = (Map<String, Object>) results.get(i);
+                            if (result.get("events") instanceof List<?> written) {
+                                pending.result().complete(events(pending.candidates(), (List<Map<String, Object>>) written));
+                            } else {
+                                pending.result().completeExceptionally(refused(result));
+                            }
+                        }
+                    }
+
+                    private static void rollback(Connection connection) {
+                        try {
+                            connection.rollback();
+                        } catch (SQLException closed) {
+                            // the connection is gone; the transaction ended with it
+                        }
+                    }
+
+                    private static void fail(List<Pending> batch, RuntimeException failure) {
+                        batch.forEach(pending -> pending.result().completeExceptionally(failure));
+                    }
+
+                    // A precondition the store judged false, or a lost race on (subject, playhead), is a conflict; else the SQL state decides.
+                    private static RuntimeException refused(Map<String, Object> result) {
+                        String state = String.valueOf(result.get("state"));
+                        String message = String.valueOf(result.get("message"));
+                        if (PRECONDITION_FAILED.equals(state)) {
+                            return violated(message);
+                        }
+                        if (UNIQUE_VIOLATION.equals(state)) {
+                            return violated("concurrent append to the same subject");
+                        }
+                        return failed("failed to append events", new SQLException(message, state));
+                    }
+
+                    private static List<Event> events(List<EventCandidate> candidates, List<Map<String, Object>> written) {
+                        List<Event> events = new ArrayList<>(candidates.size());
+                        for (int i = 0; i < candidates.size(); i++) {
+                            EventCandidate candidate = candidates.get(i);
+                            Map<String, Object> row = written.get(i);
+                            events.add(new Event(candidate.source(), candidate.subject(), candidate.type(), candidate.data(), "1.0",
+                                    String.valueOf(row.get("id")), java.time.Instant.parse(String.valueOf(row.get("recordedOn"))),
+                                    CONTENT_TYPE, null, null));
+                        }
+                        return events;
+                    }
+
+                    // One append as the store function reads it: its preconditions, then its events.
+                    @SuppressWarnings("unchecked")
+                    private Map<String, Object> item(List<EventCandidate> eventCandidates, List<Precondition> preconditions) {
+                        List<Object> checks = new ArrayList<>();
+                        for (Precondition precondition : preconditions) {
+                            Map<String, Object> check = new LinkedHashMap<>();
+                            switch (precondition) {
+                                case Precondition.SubjectIsPristine pristine -> {
+                                    check.put("kind", "pristine");
+                                    check.put("subject", pristine.subject());
+                                }
+                                case Precondition.SubjectIsPopulated populated -> {
+                                    check.put("kind", "populated");
+                                    check.put("subject", populated.subject());
+                                }
+                                case Precondition.SubjectIsOnEventId onEventId -> {
+                                    check.put("kind", "on-event");
+                                    check.put("subject", onEventId.subject());
+                                    check.put("eventId", onEventId.eventId());
+                                }
+                                case Precondition.EventQlQueryIsTrue query -> {
+                                    String text = query.query().queryString();
+                                    if (!text.startsWith(Store.GUARD_PREFIX)) {
+                                        throw new ClientException.InvalidUsageException(
+                                                "EventQL preconditions are specific to EventSourcingDB");
+                                    }
+                                    check.put("kind", "guard");
+                                    check.putAll(objectMapper.readValue(text.substring(Store.GUARD_PREFIX.length()), Map.class));
+                                }
+                            }
+                            checks.add(check);
+                        }
+                        List<Object> events = new ArrayList<>();
+                        for (EventCandidate candidate : eventCandidates) {
+                            Map<String, Object> event = new LinkedHashMap<>();
+                            event.put("source", candidate.source());
+                            event.put("subject", candidate.subject());
+                            event.put("type", candidate.type());
+                            event.put("data", candidate.data());
+                            events.add(event);
+                        }
+                        Map<String, Object> item = new LinkedHashMap<>();
+                        item.put("preconditions", checks);
+                        item.put("events", events);
+                        return item;
                     }
 
                     @Override
@@ -362,13 +641,13 @@ final class PostgresBootstrap {
                         try (Connection connection = dataSource.getConnection()) {
                             read(connection, subject, options, eventConsumer);
                         } catch (SQLException e) {
-                            throw new ClientException.TransportException("failed to read events", e);
+                            throw failed("failed to read events", e);
                         }
                     }
 
                     /**
-                     * Streams matching events, then keeps polling for later ones until the calling thread is
-                     * interrupted - the blocking contract {@code EventHandlingProcessor} drives.
+                     * Streams matching events, then waits for later ones until the calling thread is interrupted -
+                     * the blocking contract {@code EventHandlingProcessor} drives.
                      */
                     @Override
                     public void observe(String subject, Set<Option> options, Consumer<Event> eventConsumer) {
@@ -388,6 +667,7 @@ final class PostgresBootstrap {
                                     current.add(new Option.LowerBoundExclusive(String.valueOf(cursor)));
                                 }
 
+                                long seen = appendCount();
                                 List<Event> batch = new ArrayList<>();
                                 read(subject, current, batch::add);
                                 for (Event event : batch) {
@@ -395,11 +675,35 @@ final class PostgresBootstrap {
                                     cursor = Long.parseLong(event.id());
                                 }
 
-                                Thread.sleep(pollInterval.toMillis());
+                                if (batch.isEmpty()) {
+                                    awaitAppend(seen);
+                                }
                             }
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                             throw new ClientException.InterruptedException("observation interrupted", e);
+                        }
+                    }
+
+                    // This process's appends wake the feeds at once; the poll interval only bounds the wait for appends by others.
+                    private void signalAppend() {
+                        synchronized (appended) {
+                            appends++;
+                            appended.notifyAll();
+                        }
+                    }
+
+                    private long appendCount() {
+                        synchronized (appended) {
+                            return appends;
+                        }
+                    }
+
+                    private void awaitAppend(long seen) throws InterruptedException {
+                        synchronized (appended) {
+                            if (appends == seen) {
+                                appended.wait(pollInterval.toMillis());
+                            }
                         }
                     }
 
@@ -476,59 +780,6 @@ final class PostgresBootstrap {
                         return sql.toString();
                     }
 
-                    private void verify(Connection connection, Precondition precondition) throws SQLException {
-                        switch (precondition) {
-                            case Precondition.SubjectIsPristine pristine -> {
-                                if (count(connection, pristine.subject()) > 0) {
-                                    throw violated("subject is not pristine: " + pristine.subject());
-                                }
-                            }
-                            case Precondition.SubjectIsPopulated populated -> {
-                                if (count(connection, populated.subject()) == 0) {
-                                    throw violated("subject is not populated: " + populated.subject());
-                                }
-                            }
-                            case Precondition.SubjectIsOnEventId onEventId -> {
-                                Long latest = latestId(connection, onEventId.subject());
-                                if (latest == null || !String.valueOf(latest).equals(onEventId.eventId())) {
-                                    throw violated("subject moved on: " + onEventId.subject());
-                                }
-                            }
-                            case Precondition.EventQlQueryIsTrue ignored ->
-                                throw new ClientException.InvalidUsageException(
-                                        "EventQL preconditions are specific to EventSourcingDB");
-                        }
-                    }
-
-                    private Event append(Connection connection, EventCandidate candidate) throws SQLException {
-                        long playhead = latestPlayhead(connection, candidate.subject()) + 1;
-
-                        try (PreparedStatement statement = connection.prepareStatement(
-                                "INSERT INTO eventstore (source, subject, type, spec_version, data, playhead)"
-                                        + " VALUES (?, ?, ?, '1.0', ?::jsonb, ?) RETURNING id, recorded_on")) {
-                            statement.setString(1, candidate.source());
-                            statement.setString(2, candidate.subject());
-                            statement.setString(3, candidate.type());
-                            statement.setString(4, objectMapper.writeValueAsString(candidate.data()));
-                            statement.setLong(5, playhead);
-
-                            try (ResultSet rows = statement.executeQuery()) {
-                                rows.next();
-                                return new Event(
-                                        candidate.source(),
-                                        candidate.subject(),
-                                        candidate.type(),
-                                        candidate.data(),
-                                        "1.0",
-                                        String.valueOf(rows.getLong("id")),
-                                        rows.getTimestamp("recorded_on").toInstant(),
-                                        CONTENT_TYPE,
-                                        null,
-                                        null);
-                            }
-                        }
-                    }
-
                     @SuppressWarnings("unchecked")
                     private Event toEvent(ResultSet rows) throws SQLException {
                         Timestamp recordedOn = rows.getTimestamp("recorded_on");
@@ -545,43 +796,11 @@ final class PostgresBootstrap {
                                 null);
                     }
 
-                    private long count(Connection connection, String subject) throws SQLException {
-                        try (PreparedStatement statement =
-                                connection.prepareStatement("SELECT count(*) FROM eventstore WHERE subject = ?")) {
-                            statement.setString(1, subject);
-                            try (ResultSet rows = statement.executeQuery()) {
-                                rows.next();
-                                return rows.getLong(1);
-                            }
-                        }
-                    }
-
-                    private Long latestId(Connection connection, String subject) throws SQLException {
-                        return scalar(connection, "SELECT max(id) FROM eventstore WHERE subject = ?", subject);
-                    }
-
-                    private long latestPlayhead(Connection connection, String subject) throws SQLException {
-                        Long playhead =
-                                scalar(connection, "SELECT max(playhead) FROM eventstore WHERE subject = ?", subject);
-                        return playhead == null ? 0L : playhead;
-                    }
-
                     private Long latestIdOfType(Connection connection, String subject, String type) throws SQLException {
                         try (PreparedStatement statement = connection.prepareStatement(
                                 "SELECT max(id) FROM eventstore WHERE subject = ? AND type = ?")) {
                             statement.setString(1, subject);
                             statement.setString(2, type);
-                            try (ResultSet rows = statement.executeQuery()) {
-                                rows.next();
-                                long value = rows.getLong(1);
-                                return rows.wasNull() ? null : value;
-                            }
-                        }
-                    }
-
-                    private Long scalar(Connection connection, String sql, String subject) throws SQLException {
-                        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-                            statement.setString(1, subject);
                             try (ResultSet rows = statement.executeQuery()) {
                                 rows.next();
                                 long value = rows.getLong(1);
@@ -602,90 +821,24 @@ final class PostgresBootstrap {
                         return null;
                     }
 
-                    /** The framework maps a 409 onto {@code ConcurrencyException}; that is the contract for a lost race. */
+                    /** The framework maps a 409 onto {@code ConcurrencyException}; the category marks it a lost race. */
                     private static ClientException violated(String message) {
-                        return new ClientException.HttpException.HttpClientException(message, 409);
-                    }
-                }
-                """
-                .replace("{{pkg}}", basePackage);
-    }
-
-    static String devController(String basePackage) {
-        return """
-                package {{pkg}}.dev;
-
-                import java.io.IOException;
-                import java.io.UncheckedIOException;
-                import java.nio.charset.StandardCharsets;
-                import java.util.ArrayList;
-                import java.util.LinkedHashMap;
-                import java.util.List;
-                import java.util.Map;
-                import org.springframework.core.io.ClassPathResource;
-                import org.springframework.http.MediaType;
-                import org.springframework.jdbc.core.JdbcTemplate;
-                import org.springframework.web.bind.annotation.GetMapping;
-                import org.springframework.web.bind.annotation.RestController;
-                import tools.jackson.databind.ObjectMapper;
-
-                /**
-                 * Dev-only window onto the app for an external domain console (0004): the model catalog, the
-                 * authoring BPMN and the raw event stream. Not part of the domain API - never expose it in production.
-                 */
-                @RestController
-                public class DevController {
-
-                    private static final int WINDOW = 50;
-
-                    private final JdbcTemplate jdbcTemplate;
-                    private final ObjectMapper objectMapper;
-
-                    public DevController(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
-                        this.jdbcTemplate = jdbcTemplate;
-                        this.objectMapper = objectMapper;
+                        return new ClientException.HttpException.HttpClientException("state conflict: " + message, 409);
                     }
 
-                    @GetMapping(value = "/_dev/catalog", produces = MediaType.APPLICATION_JSON_VALUE)
-                    public String catalog() {
-                        return classpath("catalog.json");
+                    // A connection-class failure is transient; any other state is the database refusing, which a retry repeats.
+                    private static ClientException failed(String message, SQLException cause) {
+                        return Store.classify(cause) == Failure.Kind.TRANSIENT
+                                ? new ClientException.TransportException(message, cause)
+                                : new Refused(message + ": " + cause.getMessage(), cause);
                     }
 
-                    @GetMapping(value = "/_dev/bpmn", produces = MediaType.APPLICATION_XML_VALUE)
-                    public String bpmn() {
-                        return classpath("bpmn.xml");
-                    }
+                    /** The database refused a statement for a reason no retry gets past; the SQL state is in its cause. */
+                    public static final class Refused extends ClientException {
+                        private static final long serialVersionUID = 1L;
 
-                    /** The newest {@value #WINDOW} events, mapped to the uniform 0004 row shape, newest first. */
-                    @GetMapping(value = "/_dev/events", produces = MediaType.APPLICATION_JSON_VALUE)
-                    public List<Map<String, Object>> events() {
-                        return jdbcTemplate.query(
-                                "SELECT id, subject, type, data, playhead, recorded_on FROM eventstore"
-                                        + " ORDER BY id DESC LIMIT " + WINDOW,
-                                (rows, index) -> {
-                                    String subject = rows.getString("subject");
-                                    String[] segments = subject.split("/");
-
-                                    Map<?, ?> data = objectMapper.readValue(rows.getString("data"), Map.class);
-
-                                    Map<String, Object> row = new LinkedHashMap<>();
-                                    row.put("id", String.valueOf(rows.getLong("id")));
-                                    row.put("aggregate", segments.length > 1 ? segments[1] : "");
-                                    row.put("aggregate_id", segments.length > 0 ? segments[segments.length - 1] : "");
-                                    // Unlike EventSourcingDB, this store keeps a real per-subject sequence.
-                                    row.put("playhead", rows.getLong("playhead"));
-                                    row.put("event", rows.getString("type"));
-                                    row.put("payload", data.get("payload"));
-                                    row.put("recorded_on", rows.getTimestamp("recorded_on").toInstant().toString());
-                                    return row;
-                                });
-                    }
-
-                    private static String classpath(String name) {
-                        try {
-                            return new ClassPathResource(name).getContentAsString(StandardCharsets.UTF_8);
-                        } catch (IOException e) {
-                            throw new UncheckedIOException("failed to read " + name, e);
+                        public Refused(String message, SQLException cause) {
+                            super(message, cause);
                         }
                     }
                 }

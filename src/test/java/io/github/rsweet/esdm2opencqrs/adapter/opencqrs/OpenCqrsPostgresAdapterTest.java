@@ -45,9 +45,40 @@ class OpenCqrsPostgresAdapterTest {
                         "Dockerfile",
                         "README.md",
                         "compose.yaml",
+                        "modules.json",
                         "pom.xml",
-                        "src/main/java/app/todo/dev/DevController.java",
+                        "src/main/java/app/todo/config/HealthController.java",
+                        "src/main/java/app/todo/config/StoreConfiguration.java",
+                        "src/main/java/app/todo/support/Store.java",
                         "src/main/resources/application.properties");
+    }
+
+    /**
+     * Catches an api that starts before postgres accepts TCP (the init-time server answers on the
+     * socket only, then restarts): the schema script fails and the api exits for good.
+     */
+    @Test
+    void theApiWaitsForAReadyPostgres() {
+        assertThat(postgres.get("compose.yaml"))
+                .contains("test: [\"CMD-SHELL\", \"pg_isready -h 127.0.0.1 -U app -d app\"]")
+                .contains("      eventstore:\n        condition: service_healthy")
+                .doesNotContain("      - eventstore\n");
+    }
+
+    /**
+     * Catches an append that takes its id before it holds the store-wide lock: ids then commit out of
+     * order and every feed (PostgresFeedOrderTest runs it) passes events that commit late.
+     */
+    @Test
+    void everyAppendTakesTheStoreLockBeforeItsFirstQuery() {
+        String schema = postgres.get("src/main/resources/schema.sql");
+        String batch = schema.substring(schema.indexOf("CREATE OR REPLACE FUNCTION eventstore_append_batch("));
+
+        assertThat(batch.indexOf("PERFORM pg_advisory_xact_lock(lock_key);"))
+                .isPositive()
+                .isLessThan(batch.indexOf("eventstore_append(item->'preconditions', item->'events')"));
+        String client = postgres.get("src/main/java/app/todo/store/PostgresEventStoreClient.java");
+        assertThat(client).contains("SELECT eventstore_append_batch(?::jsonb, ?)").contains("statement.setLong(2, APPEND_LOCK);");
     }
 
     @Test
@@ -61,7 +92,10 @@ class OpenCqrsPostgresAdapterTest {
                         "src/main/java/app/todo/config/EventStoreConfiguration.java",
                         "src/main/java/app/todo/store/PostgresEventStoreClient.java",
                         "src/main/resources/schema.sql");
-        assertThat(esdb.keySet()).allMatch(postgres::containsKey);
+        Set<String> replaced = new TreeSet<>(esdb.keySet());
+        replaced.removeAll(postgres.keySet());
+        assertThat(replaced).as("the ESDB store wiring, replaced by EventStoreConfiguration")
+                .containsExactly("src/main/java/app/todo/config/StoreConfiguration.java");
     }
 
     @Test
@@ -77,8 +111,8 @@ class OpenCqrsPostgresAdapterTest {
     @Test
     void concurrencyConflictsSurfaceAsTheFrameworkExpects() {
         assertThat(postgres.get("src/main/java/app/todo/store/PostgresEventStoreClient.java"))
-                .contains("UNIQUE_VIOLATION.equals(e.getSQLState())")
-                .contains("new ClientException.HttpException.HttpClientException(message, 409)");
+                .contains("UNIQUE_VIOLATION.equals(state)")
+                .contains("new ClientException.HttpException.HttpClientException(\"state conflict: \" + message, 409)");
         assertThat(postgres.get("src/main/resources/schema.sql"))
                 .contains("CONSTRAINT eventstore_subject_playhead UNIQUE (subject, playhead)");
     }
@@ -87,8 +121,11 @@ class OpenCqrsPostgresAdapterTest {
     @Test
     void theEventWindowReportsARealPlayhead() {
         assertThat(postgres.get("src/main/java/app/todo/dev/DevController.java"))
-                .contains("row.put(\"playhead\", rows.getLong(\"playhead\"));");
-        assertThat(esdb.get("src/main/java/app/todo/dev/DevController.java")).contains("row.put(\"playhead\", null);");
+                .contains("row.put(\"playhead\", store.playhead(event.id()));");
+        assertThat(postgres.get("src/main/java/app/todo/support/Store.java"))
+                .contains("select(\"SELECT playhead FROM \" + TABLE + \" WHERE id = ?\"");
+        assertThat(esdb.get("src/main/java/app/todo/support/Store.java"))
+                .contains("public Long playhead(String id) {\n        return null;");
     }
 
     /**

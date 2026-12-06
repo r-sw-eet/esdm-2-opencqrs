@@ -164,7 +164,8 @@ public final class ModelFactory {
                             contextName,
                             Raw.stringOrNull(document.get("paradigm")),
                             Schema.fromRaw(Raw.record(document.get("schema"))),
-                            projections));
+                            projections,
+                            annotations(document)));
         }
 
         for (Map<String, Object> document : byKind.getOrDefault("query", List.of())) {
@@ -177,14 +178,168 @@ public final class ModelFactory {
                             domainName,
                             contextName,
                             Raw.string(document.get("readModel"), ""),
-                            Schema.fromRaw(Raw.record(document.get("parameters")))));
+                            Schema.fromRaw(Raw.record(document.get("parameters"))),
+                            Raw.record(document.get("parameters")),
+                            namedRules(document.get("constraints"), "rule"),
+                            resultIsList(document),
+                            annotations(document)));
         }
 
         return new Model(
                 domainName,
                 List.copyOf(contexts.values()),
                 parseFeatures(byKind.getOrDefault("feature", List.of()), domainName),
-                parsePolicies(byKind.getOrDefault("policy", List.of()), domainName));
+                parsePolicies(byKind.getOrDefault("policy", List.of()), domainName),
+                parseBoundaries(byKind.getOrDefault("dynamic-consistency-boundary", List.of())),
+                parseProcessManagers(byKind.getOrDefault("process-manager", List.of())),
+                parseEventHandlers(byKind.getOrDefault("event-handler", List.of())),
+                parseExternalSystems(byKind.getOrDefault("external-system", List.of())));
+    }
+
+    private static boolean feel(Map<String, Object> document) {
+        return "feel".equals(annotation(document, Query.LANG_ANNOTATION));
+    }
+
+    private static List<Boundary> parseBoundaries(List<Map<String, Object>> documents) {
+        List<Boundary> boundaries = new ArrayList<>();
+        for (Map<String, Object> document : documents) {
+            List<Boundary.Key> keys = Raw.list(document.get("identifiedBy")).stream()
+                    .map(Raw::record)
+                    .map(raw -> new Boundary.Key(
+                            Raw.string(raw.get("name"), ""),
+                            Raw.string(raw.get("source"), ""),
+                            Raw.stringOrNull(raw.get("field"))))
+                    .toList();
+            List<Boundary.Consult> consults = Raw.list(document.get("consults")).stream()
+                    .map(Raw::record)
+                    .map(raw -> new Boundary.Consult(
+                            Raw.string(raw.get("boundedContext"), "default"),
+                            Raw.string(raw.get("aggregate"), ""),
+                            Raw.string(raw.get("event"), ""),
+                            Raw.string(raw.get("criteria"), "")))
+                    .toList();
+            boundaries.add(new Boundary(
+                    Raw.string(document.get("name"), ""),
+                    Raw.string(Raw.record(document.get("scope")).get("boundedContext"), "default"),
+                    feel(document),
+                    keys,
+                    consults,
+                    namedRules(document.get("invariants"), "rule")));
+        }
+        return boundaries;
+    }
+
+    private static List<ProcessManager> parseProcessManagers(List<Map<String, Object>> documents) {
+        List<ProcessManager> managers = new ArrayList<>();
+        for (Map<String, Object> document : documents) {
+            List<ProcessManager.Timer> timers = Raw.list(document.get("timers")).stream()
+                    .map(Raw::record)
+                    .map(raw -> {
+                        Map<String, Object> after = Raw.record(raw.get("after"));
+                        return new ProcessManager.Timer(
+                                Raw.string(raw.get("name"), ""),
+                                Long.parseLong(Raw.string(after.get("value"), "0")),
+                                Raw.stringOrNull(after.get("unit")),
+                                Raw.stringOrNull(raw.get("at")));
+                    })
+                    .toList();
+            List<ProcessManager.Reaction> reactions = Raw.list(document.get("reactions")).stream()
+                    .map(Raw::record)
+                    .map(raw -> {
+                        Map<String, Object> when = Raw.record(raw.get("when"));
+                        return new ProcessManager.Reaction(
+                                when.containsKey("timer") ? null : eventRef(when),
+                                Raw.stringOrNull(when.get("timer")),
+                                Raw.string(raw.get("rule"), "{}"),
+                                strings(raw.get("setTimers")),
+                                strings(raw.get("cancelTimers")),
+                                Raw.list(raw.get("emits")).stream()
+                                        .map(Raw::record)
+                                        .map(emit -> new ProcessManager.CommandRef(
+                                                Raw.string(emit.get("boundedContext"), "default"),
+                                                Raw.string(emit.get("aggregate"), ""),
+                                                Raw.string(emit.get("command"), "")))
+                                        .toList());
+                    })
+                    .toList();
+            Map<String, Object> correlatedBy = Raw.record(document.get("correlatedBy"));
+            managers.add(new ProcessManager(
+                    Raw.string(document.get("name"), ""),
+                    feel(document),
+                    Raw.string(document.get("deliveryGuarantee"), ""),
+                    Raw.string(Raw.record(document.get("idempotency")).get("owner"), ""),
+                    Raw.string(correlatedBy.get("field"), "id"),
+                    Schema.fromRaw(Raw.record(document.get("state"))),
+                    Raw.list(document.get("startsWhen")).stream().map(Raw::record).map(ModelFactory::eventRef).toList(),
+                    namedRules(document.get("endsWhen"), "condition"),
+                    timers,
+                    reactions));
+        }
+        return managers;
+    }
+
+    private static List<EventHandler> parseEventHandlers(List<Map<String, Object>> documents) {
+        List<EventHandler> handlers = new ArrayList<>();
+        for (Map<String, Object> document : documents) {
+            handlers.add(new EventHandler(
+                    Raw.string(document.get("name"), ""),
+                    Raw.list(document.get("handles")).stream().map(Raw::record).map(ModelFactory::eventRef).toList(),
+                    Raw.list(document.get("sideEffects")).stream()
+                            .map(Raw::record)
+                            .map(raw -> new EventHandler.SideEffect(
+                                    Raw.string(raw.get("type"), ""),
+                                    Raw.stringOrNull(raw.get("externalSystem")),
+                                    Raw.stringOrNull(raw.get("rule"))))
+                            .toList()));
+        }
+        return handlers;
+    }
+
+    private static List<ExternalSystem> parseExternalSystems(List<Map<String, Object>> documents) {
+        List<ExternalSystem> systems = new ArrayList<>();
+        for (Map<String, Object> document : documents) {
+            systems.add(new ExternalSystem(
+                    Raw.string(document.get("name"), ""),
+                    Raw.string(document.get("direction"), ""),
+                    Raw.string(document.get("category"), ""),
+                    strings(document.get("capabilities"))));
+        }
+        return systems;
+    }
+
+    private static ProcessManager.EventRef eventRef(Map<String, Object> raw) {
+        return new ProcessManager.EventRef(
+                Raw.string(raw.get("boundedContext"), "default"),
+                Raw.string(raw.get("aggregate"), ""),
+                Raw.string(raw.get("event"), ""));
+    }
+
+    private static List<String> strings(Object raw) {
+        return Raw.list(raw).stream().map(String::valueOf).toList();
+    }
+
+    private static List<Query.NamedRule> namedRules(Object raw, String ruleKey) {
+        return Raw.list(raw).stream()
+                .map(Raw::record)
+                .map(entry -> new Query.NamedRule(
+                        Raw.string(entry.get("name"), ""), Raw.string(entry.get(ruleKey), "")))
+                .toList();
+    }
+
+    /** {@code result.type: array} is a list; without a result type, a query without parameters is one. */
+    private static boolean resultIsList(Map<String, Object> document) {
+        Object type = Raw.record(document.get("result")).get("type");
+        if (type != null) {
+            return "array".equals(type);
+        }
+        return Raw.record(Raw.record(document.get("parameters")).get("properties")).isEmpty();
+    }
+
+    private static Map<String, String> annotations(Map<String, Object> document) {
+        Map<String, String> annotations = new LinkedHashMap<>();
+        Raw.record(Raw.record(document.get("metadata")).get("annotations"))
+                .forEach((key, value) -> annotations.put(key, value == null ? null : String.valueOf(value)));
+        return annotations;
     }
 
     private static List<Policy> parsePolicies(List<Map<String, Object>> documents, String domainName) {
