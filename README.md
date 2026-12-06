@@ -15,6 +15,20 @@ in, an equivalent event-sourced app out**, in a different stack. All four serve 
 surface and write the same event envelope, so their apps are behaviorally conformant and can share
 a store.
 
+## The ESDM generator family
+
+Version: v0.2.0 (the wave 3 family release: merged library example, one numbers contract, all contract checks green)
+
+| Component  | Stack             | Repository                                                     |
+|------------|-------------------|----------------------------------------------------------------|
+| `symfony`  | PHP/Symfony 7     | [esdm-2-symfony](https://github.com/r-sw-eet/esdm-2-symfony)   |
+| `nimbus`   | TypeScript/NestJS | [esdm-2-nimbus](https://github.com/r-sw-eet/esdm-2-nimbus)     |
+| `python`   | Python/Django     | [esdm-2-python](https://github.com/r-sw-eet/esdm-2-python)     |
+| `rust`     | Rust              | esdm-2-rust                                                    |
+| `opencqrs` | Java/Spring       | [esdm-2-opencqrs](https://github.com/r-sw-eet/esdm-2-opencqrs) |
+| Spec       | ESDM extensions   | [esdm-extensions](https://github.com/r-sw-eet/esdm-extensions) |
+| Benchmarks | —                 | esdm-bench                                                     |
+
 ## Status
 
 **Working.** The generator emits, compiles and boots real apps: all five example models generate,
