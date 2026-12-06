@@ -34,7 +34,7 @@ import org.junit.jupiter.api.Test;
 class SearchVocabularyTest {
 
     private static final String NAME = "w3-opencqrs-t-mongo";
-    private static final int PORT = 18871;
+    private static final int PORT = Containers.freePort();
     private static final String DB = "vocab";
     private static final String PKG = "t.read.listing.companies";
 

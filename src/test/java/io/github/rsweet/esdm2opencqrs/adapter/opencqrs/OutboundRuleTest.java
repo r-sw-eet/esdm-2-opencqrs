@@ -24,9 +24,9 @@ import org.junit.jupiter.api.Test;
 class OutboundRuleTest {
 
     private static final String NAME = "w3-opencqrs-t-mongo-out";
-    private static final int MONGO_PORT = 18877;
-    private static final int PROVIDER_PORT = 18878;
-    private static final int NOBODY_PORT = 18879;
+    private static final int MONGO_PORT = Containers.freePort();
+    private static final int PROVIDER_PORT = Containers.freePort();
+    private static final int NOBODY_PORT = Containers.freePort();
     private static final String HANDLER = "handler_sync_contact_1";
 
     private static final String DRIVE = """

@@ -9,7 +9,7 @@ import picocli.CommandLine;
         name = "esdm2opencqrs",
         description = "ESDM model in, a runnable Spring Boot + OpenCQRS application out.",
         mixinStandardHelpOptions = true,
-        version = "esdm2opencqrs 0.1.0",
+        versionProvider = GeneratorVersion.class,
         subcommands = {GenerateCommand.class, TargetsCommand.class, ConformanceCommand.class})
 public final class Main implements Runnable {
 

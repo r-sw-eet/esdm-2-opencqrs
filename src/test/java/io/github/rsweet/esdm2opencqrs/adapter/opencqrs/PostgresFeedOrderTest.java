@@ -34,7 +34,7 @@ class PostgresFeedOrderTest {
     private static final String CLIENT = "com.opencqrs.esdb.client.";
 
     private static final String NAME = "w3-opencqrs-t-pg";
-    private static final int PORT = 18872;
+    private static final int PORT = Containers.freePort();
 
     /**
      * The real mapper, with a hook that runs inside the append's transaction: after the store call inserted

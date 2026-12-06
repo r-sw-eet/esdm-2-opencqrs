@@ -16,7 +16,7 @@ import org.junit.jupiter.api.Test;
 class EsdbStoreTest {
 
     private static final String NAME = "w3-opencqrs-t-esdb";
-    private static final int PORT = 18870;
+    private static final int PORT = Containers.freePort();
 
     /** Drives the emitted store from inside the runtime's world; every answer comes back as plain strings and maps. */
     private static final String DRIVE = """

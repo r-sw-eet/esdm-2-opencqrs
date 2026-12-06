@@ -145,6 +145,9 @@ public final class Store {
     }
 
     private static boolean transientSql(SQLException sql) {
+        if (tlsRefused(sql)) {
+            return false;
+        }
         String state = sql.getSQLState();
         if (state != null) {
             return state.startsWith("08") || TRANSIENT_STATES.contains(state);
@@ -156,6 +159,18 @@ public final class Store {
         }
         for (Throwable cause = sql.getCause(); cause != null; cause = Failure.next(cause)) {
             if (cause instanceof java.io.IOException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // TLS that refused to start counts though the driver calls it a connection failure (08); a TLS close does not (R6-7).
+    private static boolean tlsRefused(SQLException sql) {
+        for (Throwable cause = sql.getCause(); cause != null; cause = Failure.next(cause)) {
+            if (cause instanceof javax.net.ssl.SSLHandshakeException || cause instanceof javax.net.ssl.SSLPeerUnverifiedException
+                    || cause instanceof javax.net.ssl.SSLProtocolException || cause instanceof javax.net.ssl.SSLKeyException
+                    || cause instanceof java.security.cert.CertificateException) {
                 return true;
             }
         }

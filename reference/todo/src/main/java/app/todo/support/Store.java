@@ -76,6 +76,36 @@ public final class Store {
         public Closed(String message) {
             super(message);
         }
+
+        public Closed(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /** No answer came, or the answer broke off: an outage, whatever name the transport gave its IOException. */
+    public static final class Unreachable extends UncheckedIOException {
+        private static final long serialVersionUID = 1L;
+
+        public Unreachable(String message, IOException cause) {
+            super(message, cause);
+        }
+    }
+
+    // A garbled answer or a TLS refusal is not an outage: it counts like any failure the store did not explain.
+    private static UncheckedIOException broken(String message, IOException failure) {
+        return refused(failure) ? new UncheckedIOException(message, failure) : new Unreachable(message, failure);
+    }
+
+    // Malformed HTTP, or TLS that refused to start; a peer closing an established TLS connection is a close (R6-7).
+    static boolean refused(IOException failure) {
+        for (Throwable cause = failure; cause != null; cause = Failure.next(cause)) {
+            if (cause instanceof java.net.ProtocolException || cause instanceof javax.net.ssl.SSLHandshakeException
+                    || cause instanceof javax.net.ssl.SSLPeerUnverifiedException || cause instanceof javax.net.ssl.SSLProtocolException
+                    || cause instanceof javax.net.ssl.SSLKeyException || cause instanceof java.security.cert.CertificateException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** One equality selector of a boundary: an event type and the payload fields it must carry. */
@@ -102,6 +132,9 @@ public final class Store {
      */
     public static Failure.Kind classify(Throwable failure) {
         for (Throwable cause = failure; cause != null; cause = Failure.next(cause)) {
+            if (cause instanceof Unreachable) {
+                return Failure.Kind.TRANSIENT;
+            }
             Integer status = null;
             String answer = null;
             if (cause instanceof Rejected rejected) {
@@ -211,7 +244,10 @@ public final class Store {
                         if (body.stalled()) {
                             throw new Closed("the store sent nothing for " + STALL_MS / 1_000 + " s");
                         }
-                        throw new UncheckedIOException("the feed broke off", e);
+                        if (refused(e)) {
+                            throw new UncheckedIOException("the feed broke off", e);
+                        }
+                        throw new Closed("the feed broke off", e);
                     }
                     if (text == null) {
                         if (closed) {
@@ -335,7 +371,7 @@ public final class Store {
                         "the store sent nothing for " + STALL_MS / 1_000 + " s (verify-api-token)"));
             }
         } catch (IOException e) {
-            throw new UncheckedIOException("failed to read verify-api-token", e);
+            throw broken("failed to read verify-api-token", e);
         }
         Object type = null;
         try {
@@ -404,7 +440,7 @@ public final class Store {
                         "the store sent nothing for " + STALL_MS / 1_000 + " s (" + endpoint + ")"));
             }
         } catch (IOException e) {
-            throw new UncheckedIOException("failed to read " + endpoint, e);
+            throw broken("failed to read " + endpoint, e);
         }
     }
 
@@ -418,7 +454,7 @@ public final class Store {
         try {
             response = http.send(request, handler);
         } catch (IOException e) {
-            throw new UncheckedIOException("the store is out of reach (" + endpoint + ")", e);
+            throw broken("the store is out of reach (" + endpoint + ")", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new Failure.Stopped("interrupted while calling the store");

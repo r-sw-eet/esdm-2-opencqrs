@@ -6,12 +6,15 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import tools.jackson.databind.json.JsonMapper;
 
 /** The emitted modules.json against the shared module map's own checker, in enforce mode, on both targets. */
 class ModulesConformanceTest {
@@ -41,5 +44,23 @@ class ModulesConformanceTest {
         assertThat(check.waitFor(60, TimeUnit.SECONDS)).isTrue();
         assertThat(check.exitValue()).as(app + (postgres ? " on postgres" : " on eventsourcingdb") + ":\n" + out).isZero();
         assertThat(out).contains("0 errors");
+    }
+
+    /** Catches an app that cannot say which generator build and blueprint made it (blueprint R6-5, change rule 7). */
+    @Tag("R6-5.modules-json-names-both-versions")
+    @ParameterizedTest
+    @CsvSource({"todo, false", "todo, true"})
+    @SuppressWarnings("unchecked")
+    void r6_5_theModuleMapNamesTheGeneratorAndBlueprintVersions(String app, boolean postgres) throws IOException {
+        OpenCqrsAdapter adapter = postgres ? new OpenCqrsPostgresAdapter() : new OpenCqrsAdapter();
+        Map<String, Object> document = JsonMapper.builder().build().readValue(RuntimeHarness.generate(adapter, app).get("modules.json"),
+                Map.class);
+
+        assertThat(new ArrayList<>(document.keySet()).subList(0, 5))
+                .containsExactly("format", "generator", "generatorVersion", "blueprint", "target");
+        assertThat(document.get("generatorVersion")).isEqualTo(System.getProperty("esdm2opencqrs.buildVersion"));
+        assertThat(document.get("blueprint")).isEqualTo("0.3.0");
+        String version = (String) document.get("generatorVersion");
+        assertThat(version.substring(0, version.lastIndexOf('.'))).as("major.minor follow the blueprint").isEqualTo("0.3");
     }
 }

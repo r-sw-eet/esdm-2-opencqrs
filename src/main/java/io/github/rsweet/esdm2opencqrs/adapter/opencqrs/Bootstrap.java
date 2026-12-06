@@ -354,13 +354,13 @@ final class Bootstrap {
 
                 ## Surface
 
-                | Route                        | Purpose                                  |
-                | ---------------------------- | ---------------------------------------- |
-                | `POST /<context>/<command>`  | fire a command                           |
-                | `GET  /<context>/<query>`    | read a read model                        |
-                | `GET  /_dev/catalog`         | the model catalog (0004 console contract) |
-                | `GET  /_dev/bpmn`            | the authoring diagram                    |
-                | `GET  /_dev/events`          | the newest 50 raw events                 |
+                | Route                       | Purpose                                   |
+                |-----------------------------|-------------------------------------------|
+                | `POST /<context>/<command>` | fire a command                            |
+                | `GET  /<context>/<query>`   | read a read model                         |
+                | `GET  /_dev/catalog`        | the model catalog (0004 console contract) |
+                | `GET  /_dev/bpmn`           | the authoring diagram                     |
+                | `GET  /_dev/events`         | the newest 50 raw events                  |
 
                 Events are written as `<domain>.<aggregate>.<event>` on subject `/<aggregate>/<id>`,
                 with `data = { payload, nimbusMeta }` - the envelope shared with the sibling

@@ -28,7 +28,7 @@ import tools.jackson.databind.json.JsonMapper;
 class TelemetryTest {
 
     private static final String NAME = "w3-opencqrs-t-esdb-telemetry";
-    private static final int PORT = 18868;
+    private static final int PORT = Containers.freePort();
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final String UUID_V7 = "[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
 

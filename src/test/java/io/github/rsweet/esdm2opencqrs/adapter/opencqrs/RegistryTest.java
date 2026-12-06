@@ -26,7 +26,7 @@ import org.junit.jupiter.api.Test;
 class RegistryTest {
 
     private static final String NAME = "w3-opencqrs-t-mongo";
-    private static final int PORT = 18871;
+    private static final int PORT = Containers.freePort();
 
     /** Test hooks in the runtime's own package: records the pauses instead of sleeping them. */
     private static final String PROBE = """

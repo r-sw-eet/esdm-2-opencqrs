@@ -23,7 +23,7 @@ import org.junit.jupiter.api.Test;
 class HaltCountingTest {
 
     private static final String NAME = "w3-opencqrs-t-mongo-count";
-    private static final int PORT = 18881;
+    private static final int PORT = Containers.freePort();
 
     /** Test hooks in the runtime's own package; Flaky misses one status write, as an outage would. */
     private static final String PROBE = """

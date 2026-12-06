@@ -18,7 +18,7 @@ import org.postgresql.ds.PGSimpleDataSource;
 class PostgresStoreTest {
 
     private static final String NAME = "w3-opencqrs-t-pg";
-    private static final int PORT = 18872;
+    private static final int PORT = Containers.freePort();
 
     private static final String DRIVE = """
             package t.drive;
@@ -279,7 +279,7 @@ class PostgresStoreTest {
     @Test
     void aFeedIsOpenOnlyOnceTheStoreAnsweredARead() {
         assertThat(call("observe", call("store", dataSource))).as("the live store opens").isNull();
-        PGSimpleDataSource gone = dataSource("jdbc:postgresql://127.0.0.1:18879/app", "app", "app");
+        PGSimpleDataSource gone = dataSource("jdbc:postgresql://127.0.0.1:" + Containers.freePort() + "/app", "app", "app");
         Throwable failure = (Throwable) call("observe", call("store", gone));
         assertThat(failure).as("opening a feed on a gone store fails at once").isNotNull();
         assertThat(call("outage", failure)).as("and only as an outage").isEqualTo(true);
@@ -362,7 +362,7 @@ class PostgresStoreTest {
         assertThat(refused.getCause()).isInstanceOf(SQLException.class);
         assertThat(((SQLException) refused.getCause()).getSQLState()).isEqualTo("23502");
 
-        Object gone = call("client", dataSource("jdbc:postgresql://127.0.0.1:18879/app", "app", "app"));
+        Object gone = call("client", dataSource("jdbc:postgresql://127.0.0.1:" + Containers.freePort() + "/app", "app", "app"));
         Throwable outage = (Throwable) call("append", gone, List.of(call("event", "/x/1", "io.t.created", Map.of())), List.of());
         assertThat(judged(outage)).containsEntry("type", "TransportException").containsEntry("rule", "TRANSIENT");
 
@@ -601,5 +601,22 @@ class PostgresStoreTest {
             assertThat(metrics.get("postgresql_operation_total")).hasToString("{unit=, points=["
                     + "{labels={operation=writeEvents, status=error}, value=1}, {labels={operation=writeEvents, status=success}, value=1}]}");
         }
+    }
+
+    /** R6-7: catches TLS refusing to start taken for an outage (08), and a TLS close under 08 counted. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void r6_7_aTlsHandshakeFailureCountsAndATlsCloseIsAnOutage() {
+        Throwable handshake = new org.postgresql.util.PSQLException("SSL error: PKIX path building failed",
+                org.postgresql.util.PSQLState.CONNECTION_UNABLE_TO_CONNECT,
+                new javax.net.ssl.SSLHandshakeException("PKIX path building failed"));
+        Throwable closed = new org.postgresql.util.PSQLException("SSL SYSCALL error: EOF detected",
+                org.postgresql.util.PSQLState.CONNECTION_FAILURE, new javax.net.ssl.SSLException("Connection reset"));
+
+        Map<String, Object> refused = (Map<String, Object>) runtime.call("t.drive.Drive", "judged", handshake);
+        Map<String, Object> close = (Map<String, Object>) runtime.call("t.drive.Drive", "judged", closed);
+
+        assertThat(refused.get("rule")).as("a handshake failure counts").isEqualTo("FATAL");
+        assertThat(close.get("rule")).as("a TLS close is an outage").isEqualTo("TRANSIENT");
     }
 }

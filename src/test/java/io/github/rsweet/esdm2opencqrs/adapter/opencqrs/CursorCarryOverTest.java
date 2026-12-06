@@ -16,7 +16,7 @@ import org.junit.jupiter.api.Test;
 class CursorCarryOverTest {
 
     private static final String NAME = "w3-opencqrs-t-mongo";
-    private static final int PORT = 18871;
+    private static final int PORT = Containers.freePort();
 
     private static MongoClient client;
     private static MongoDatabase database;

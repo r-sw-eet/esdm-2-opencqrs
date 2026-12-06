@@ -1,5 +1,6 @@
 package io.github.rsweet.esdm2opencqrs.adapter.opencqrs;
 
+import io.github.rsweet.esdm2opencqrs.GeneratorVersion;
 import io.github.rsweet.esdm2opencqrs.adapter.GeneratedProject;
 import io.github.rsweet.esdm2opencqrs.model.Aggregate;
 import io.github.rsweet.esdm2opencqrs.model.Boundary;
@@ -22,6 +23,8 @@ final class ModulesEmitter {
 
     static final String FORMAT = "esdm-extensions.io/modules/v1";
     static final String GENERATOR = "esdm-2-opencqrs";
+    /** The family blueprint version this generator implements (esdm-extensions blueprint/BLUEPRINT.md). */
+    static final String BLUEPRINT = "0.3.0";
 
     private ModulesEmitter() {}
 
@@ -119,6 +122,8 @@ final class ModulesEmitter {
         Map<String, Object> document = new LinkedHashMap<>();
         document.put("format", FORMAT);
         document.put("generator", GENERATOR);
+        document.put("generatorVersion", GeneratorVersion.VALUE);
+        document.put("blueprint", BLUEPRINT);
         document.put("target", target);
         document.put("language", "java");
         document.put("eventStore", postgres ? "postgresql" : "eventsourcingdb");

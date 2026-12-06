@@ -9,7 +9,6 @@ import com.mongodb.client.model.Updates;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -284,7 +283,6 @@ public final class Ops {
     }
 
     /** Passes over what the instance halted on: its failed outbox command, or the event or timer /health names. */
-    @SuppressWarnings("unchecked")
     static Map<String, Object> skipInstance(MongoDatabase database, String process, String instance, String commandId) {
         MongoCollection<Document> instances = known(database, process);
         Document record = haltedRecord(instances, process, instance);
@@ -300,9 +298,8 @@ public final class Ops {
         out.put("skipped", process);
         out.put("instance", instance);
         if (commandRef != null && commandRef.get("id").equals(commandId)) {
-            List<Object> outbox = new ArrayList<>((List<Object>) record.getOrDefault("outbox", List.of()));
-            outbox.removeIf(entry -> entry instanceof Map<?, ?> owed && commandId.equals(String.valueOf(owed.get("id"))));
-            instances.updateOne(Filters.eq("_id", instance), Updates.set("outbox", outbox));
+            // Only the skipped entry leaves: a command another lane queued meanwhile stays owed.
+            instances.updateOne(Filters.eq("_id", instance), Updates.pull("outbox", Filters.eq("id", commandId)));
             out.put("command", commandRef);
             out.put("event", null);
         } else if (asked.equals(eventHalted)) {

@@ -27,7 +27,7 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 class WorkerBootTest {
 
     private static final String SECURED = "w3-opencqrs-t-mongo-auth";
-    private static final int SECURED_PORT = 18864;
+    private static final int SECURED_PORT = Containers.freePort();
 
     private static final String PRINTING_LOGGER = "package org.slf4j; public final class LoggerFactory {"
             + " public static Logger getLogger(Class<?> c) { return new Logger() {"

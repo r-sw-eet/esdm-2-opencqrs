@@ -1,6 +1,8 @@
 {
   "format": "esdm-extensions.io/modules/v1",
   "generator": "esdm-2-opencqrs",
+  "generatorVersion": "0.3.0",
+  "blueprint": "0.3.0",
   "target": "opencqrs-eventsourcingdb",
   "language": "java",
   "eventStore": "eventsourcingdb",

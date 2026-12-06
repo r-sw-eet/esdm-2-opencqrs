@@ -19,7 +19,7 @@ import tools.jackson.databind.json.JsonMapper;
 class SubscriptionListTest {
 
     private static final String NAME = "w3-opencqrs-t-mongo";
-    private static final int PORT = 18871;
+    private static final int PORT = Containers.freePort();
     private static final Pattern ID = Pattern.compile("public static final String ID = \"([^\"]+)\";");
     private static final Pattern START = Pattern.compile("public Subscription\\.Start start\\(\\) \\{\\s*return Subscription\\.Start\\.(\\w+);");
 

@@ -31,8 +31,8 @@ import tools.jackson.databind.json.JsonMapper;
 class HttpEnvelopeTest {
 
     private static final String NAME = "w3-opencqrs-t-mongo-http";
-    private static final int MONGO_PORT = 18873;
-    private static final int SILENT_PORT = 18874;
+    private static final int MONGO_PORT = Containers.freePort();
+    private static final int SILENT_PORT = Containers.freePort();
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
     // A command route of the generated shape: a typed record read from the body.

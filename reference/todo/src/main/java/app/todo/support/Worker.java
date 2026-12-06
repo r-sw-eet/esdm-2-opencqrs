@@ -118,12 +118,29 @@ public class Worker implements InitializingBean, SmartLifecycle {
         for (Subscription.Definition definition : definitions) {
             Subscription subscription = new Subscription(definition, store, registry, cursor);
             Thread thread = Thread.ofPlatform().name(definition.id()).daemon(false).start(() -> {
-                try {
-                    subscription.run();
-                } catch (InterruptedException | Failure.Stopped stopped) {
-                    // shutting down
-                } catch (RuntimeException | Error failure) {
-                    ended(definition.id(), failure);
+                while (true) {
+                    try {
+                        subscription.run();
+                    } catch (InterruptedException | Failure.Stopped stopped) {
+                        if (!running) {
+                            return;
+                        }
+                        // Not the shutdown: a stray interrupt is transient, the feed reads on from its saved cursor.
+                        Thread.interrupted();
+                        log.warn("subscription {} was interrupted while the worker runs; it reads on: {}", definition.id(),
+                                Failure.describe(stopped));
+                        try {
+                            Failure.pause.sleep(Failure.INITIAL_DELAY_MS);
+                        } catch (InterruptedException stopping) {
+                            if (!running) {
+                                return;
+                            }
+                        }
+                        continue;
+                    } catch (RuntimeException | Error failure) {
+                        ended(definition.id(), failure);
+                    }
+                    return;
                 }
             });
             threads.add(thread);
@@ -143,7 +160,7 @@ public class Worker implements InitializingBean, SmartLifecycle {
             }
         }
         clearHeartbeat();
-        log.error("CRITICAL: The feed of {} ended: {}", id, Failure.describe(failure), failure);
+        log.error("CRITICAL: The feed of {} ended: {}", id, Failure.describe(failure), Failure.loggable(failure));
         // Exits from a thread of its own: the shutdown hook joins every feed thread, this one included.
         Thread.ofPlatform().name("worker-exit").start(() -> System.exit(1));
     }

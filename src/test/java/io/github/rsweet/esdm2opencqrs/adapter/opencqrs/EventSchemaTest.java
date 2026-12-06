@@ -24,8 +24,8 @@ class EventSchemaTest {
 
     private static final String ESDB = "w3-opencqrs-t-esdb";
     private static final String MONGO = "w3-opencqrs-t-mongo";
-    private static final int ESDB_PORT = 18870;
-    private static final int MONGO_PORT = 18871;
+    private static final int ESDB_PORT = Containers.freePort();
+    private static final int MONGO_PORT = Containers.freePort();
 
     private static final String DRIVE = """
             package t.drive;

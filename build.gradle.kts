@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "io.github.rsweet"
-version = "0.1.0"
+version = "0.3.0"
 
 repositories {
     mavenCentral()
@@ -46,10 +46,20 @@ application {
     mainClass = "io.github.rsweet.esdm2opencqrs.Main"
 }
 
+// The generator reads its own version from this one place (Main's --version, modules.json generatorVersion).
+tasks.processResources {
+    val generatorVersion = project.version.toString()
+    inputs.property("version", generatorVersion)
+    filesMatching("**/generator.properties") {
+        expand("version" to generatorVersion)
+    }
+}
+
 tasks.test {
     useJUnitPlatform()
     // The emitted runtime refuses to start without a role; in-process tests run as the debug role.
     environment("APP_ROLE", "all")
+    systemProperty("esdm2opencqrs.buildVersion", project.version.toString())
     testLogging {
         events("passed", "skipped", "failed")
     }

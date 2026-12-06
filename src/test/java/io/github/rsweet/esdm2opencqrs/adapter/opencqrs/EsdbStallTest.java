@@ -21,7 +21,7 @@ import org.junit.jupiter.api.Test;
  */
 class EsdbStallTest {
 
-    private static final int PORT = 18865;
+    private static final int PORT = Containers.freePort();
 
     private static final String DRIVE = """
             package t.drive;

@@ -114,12 +114,15 @@ class ProposalEmittersTest {
                 .contains("if (instance != null && position <= ((Number) instance.get(\"position\")).longValue()) {")
                 .contains("!armingId.equals(String.valueOf(timer.get(\"armingId\")))")
                 // 0006 section 6: a command's id ends in its trigger, the event's position or the timer's arming id.
-                .contains("commit(instance, stamped(commands, key, armingId));")
-                .contains("commit(instance, stamped(commands, key, String.valueOf(position)));")
+                .contains("commit(instance, stamped(commands, key, armingId), position, timerName, armingId)")
+                .contains("commit(instance, stamped(commands, key, String.valueOf(position)), position, null, null)")
                 .contains("return MANAGER + \":\" + key + \":\" + trigger + \":\" + index;")
                 .contains("if (retired) {\n            timers.clear();")
                 .contains("arm(timers, \"trial-end\", at.atZone(java.time.ZoneOffset.UTC).plus(3, java.time.temporal.ChronoUnit.SECONDS)");
-        assertThat(pm).contains("        save(instance);\n        dispatch(instance);")
+        // Blueprint R6-1: the step lands in one guarded update that only appends its commands, then they are sent.
+        assertThat(pm).contains("update.push(\"outbox\").each(commands.toArray());")
+                .doesNotContain("update.set(\"outbox\"")
+                .contains("        dispatchIfOwed(key, instance, commands);")
                 .contains("onEvent(fed.trigger(), fed.starts(), fed.event(), raw.position(), raw.time());");
     }
 

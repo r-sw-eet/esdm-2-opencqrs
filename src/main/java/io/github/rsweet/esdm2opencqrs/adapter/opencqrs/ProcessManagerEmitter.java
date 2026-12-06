@@ -292,16 +292,20 @@ final class ProcessManagerEmitter {
         body.add("            log.info(\"process manager " + manager.name() + " sent {} ({})\", name, commandId);");
         body.add("            return true;");
         body.add("        } catch (RuntimeException e) {");
+        // A value that cannot be read is no refusal: the dispatch counts it as fatal under UNREADABLE_ERROR.
+        body.add("            if (Failure.unreadable(e)) {");
+        body.add("                throw e;");
+        body.add("            }");
         body.add("            Failure.Kind kind = Failure.classify(e);");
         // A domain refusal is final after one send; a refusal of the command itself counts towards the halt.
         body.add("            if (Failure.domainRefusal(e)) {");
-        body.add("                log.warn(\"process manager " + manager.name() + ": {} ({}) was refused by the domain: {}\", name, commandId, e.toString());");
+        body.add("                log.warn(\"process manager " + manager.name() + ": {} ({}) was refused by the domain: {}\", name, commandId, Failure.describe(e));");
         body.add("                return true;");
         body.add("            }");
         body.add("            if (kind != Failure.Kind.TRANSIENT) {");
         body.add("                throw e;");
         body.add("            }");
-        body.add("            log.warn(\"process manager " + manager.name() + ": {} ({}) stays in the outbox: {}\", name, commandId, e.toString());");
+        body.add("            log.warn(\"process manager " + manager.name() + ": {} ({}) stays in the outbox: {}\", name, commandId, Failure.describe(e));");
         body.add("            return false;");
         body.add("        }");
         body.add("    }");
@@ -474,13 +478,43 @@ final class ProcessManagerEmitter {
                     /** Applies one event; false when the instance halted on it, or it waits in the inbox behind a halt. */
                     private boolean applyEvent(String key, String trigger, boolean starts, Map<String, Object> event, long position,
                             Instant at, boolean fromInbox) {
+                        // A guard miss means another worker wrote the instance meanwhile: read it again and apply again.
+                        for (int race = 0; race < COMMIT_RACES; race++) {
+                            Boolean applied = tryEvent(key, trigger, starts, event, position, at, fromInbox);
+                            if (applied != null) {
+                                return applied;
+                            }
+                        }
+                        throw new CommitRaces(key, position);
+                    }
+
+                    /** Guard misses one event step rereads before it fails transient; a lost race never counts toward a halt. */
+                    static final int COMMIT_RACES = 16;
+
+                    static final class CommitRaces extends RuntimeException implements Failure.SelfClassified {
+                        private static final long serialVersionUID = 1L;
+
+                        CommitRaces(String key, long position) {
+                            super("instance " + key + " kept changing under event " + position + " (" + COMMIT_RACES + " races)");
+                        }
+
+                        @Override
+                        public Failure.Kind kind() {
+                            return Failure.Kind.TRANSIENT;
+                        }
+                    }
+
+                    private Boolean tryEvent(String key, String trigger, boolean starts, Map<String, Object> event, long position,
+                            Instant at, boolean fromInbox) {
                         Document instance = stored(mongo.findById(key, Document.class, COLLECTION));
                         if (instance != null && position <= ((Number) instance.get("position")).longValue()) {
                             return true;
                         }
                         // A halt and a parked inbox are read from the store, so an ops repair from another process is seen at once.
-                        if (!fromInbox && instance != null && (instance.get("halted") != null || Boolean.TRUE.equals(instance.get("parked")))) {
-                            park(key, trigger, event, position, at);
+                        if (instance != null && (instance.get("halted") != null || !fromInbox && Boolean.TRUE.equals(instance.get("parked")))) {
+                            if (!fromInbox) {
+                                park(key, trigger, event, position, at);
+                            }
                             return false;
                         }
                         boolean live = instance != null && !Boolean.TRUE.equals(instance.get("retired"));
@@ -488,10 +522,10 @@ final class ProcessManagerEmitter {
                             if (!starts || (instance != null && instance.get("retiredAt") instanceof Number end && position <= end.longValue())) {
                                 return true;
                             }
-                            Document kept = instance;
+                            Object counted = instance == null ? null : instance.get("failingStep");
                             instance = fresh(key);
-                            if (kept != null && kept.get("parked") != null) {
-                                instance.put("parked", kept.get("parked"));
+                            if (counted != null) {
+                                instance.put("failingStep", counted);
                             }
                         }
                         List<Map<String, Object>> commands = handleOrHalt(trigger, instance, event, at, "event:" + position,
@@ -501,7 +535,11 @@ final class ProcessManagerEmitter {
                             return false;
                         }
                         instance.put("position", position);
-                        commit(instance, stamped(commands, key, String.valueOf(position)));
+                        if (!commit(instance, stamped(commands, key, String.valueOf(position)), position, null, null)) {
+                            return null;
+                        }
+                        forgive(key, instance.get("failingStep"));
+                        dispatchIfOwed(key, instance, commands);
                         return true;
                     }
 
@@ -551,7 +589,19 @@ final class ProcessManagerEmitter {
                             }
                             mongo.getCollection(INBOX).deleteOne(new Document("_id", parked.get("_id")));
                         }
+                        unpark(key);
+                    }
+
+                    // Only an empty inbox clears the mark; an event parked meanwhile (by park: inbox entry first) sets it again.
+                    private void unpark(String key) {
+                        var inbox = mongo.getCollection(INBOX);
+                        if (inbox.countDocuments(com.mongodb.client.model.Filters.eq("instance", key), new com.mongodb.client.model.CountOptions().limit(1)) > 0) {
+                            return;
+                        }
                         mongo.getCollection(COLLECTION).updateOne(new Document("_id", key), new Document("$unset", new Document("parked", "")));
+                        if (inbox.countDocuments(com.mongodb.client.model.Filters.eq("instance", key), new com.mongodb.client.model.CountOptions().limit(1)) > 0) {
+                            mongo.getCollection(COLLECTION).updateOne(new Document("_id", key), new Document("$set", new Document("parked", true)));
+                        }
                     }
 
                     /** 0006 section 6: an outbox command id names the manager, the instance, the trigger and the command's place. */
@@ -580,23 +630,24 @@ final class ProcessManagerEmitter {
                                 if (Boolean.TRUE.equals(instance.get("retired")) && instance.get("retiredAt") == null) {
                                     instance.put("retiredAt", retirePosition);
                                 }
-                                // A step that goes through clears the count of the failing step.
-                                instance.remove("stepFailures");
-                                instance.remove("failingStep");
                                 return commands;
-                            } catch (RuntimeException e) {
-                                if (Failure.classify(e) == Failure.Kind.TRANSIENT) {
-                                    throw e;
+                            } catch (Throwable e) {
+                                // Any throwable counts on the instance (R6-6); a stop and a transient failure go on to the lane.
+                                if (Failure.interruptedCause(e) || Failure.classify(e) == Failure.Kind.TRANSIENT) {
+                                    throw Failure.rethrow(e);
                                 }
                                 int failures = strikeStep(key, step);
+                                // The view knows the count it wrote, so the step that then goes through forgives it.
+                                instance.put("stepFailures", failures);
+                                instance.put("failingStep", step);
                                 if (failures >= Failure.DETERMINISTIC_ATTEMPTS) {
                                     log.error("CRITICAL: process manager {}: instance {} halted on {} after {} attempts: {}", ID, key,
-                                            step, failures, e.toString());
+                                            step, failures, Failure.describe(e));
                                     registry.haltProcess(COLLECTION, key, null, cause, Failure.describe(e), failures, insertable(key));
                                     return null;
                                 }
                                 log.warn("process manager {}: instance {} failed on {} ({}/{}): {}", ID, key, step, failures,
-                                        Failure.DETERMINISTIC_ATTEMPTS, e.toString());
+                                        Failure.DETERMINISTIC_ATTEMPTS, Failure.describe(e));
                                 try {
                                     Failure.pause.sleep(Failure.delay(failures));
                                 } catch (InterruptedException stopped) {
@@ -746,14 +797,77 @@ final class ProcessManagerEmitter {
                         return next == null ? null : iso(next);
                     }
 
-                    /** 0006 section 5: state, timers, position, retirement and the commands land in one write. */
-                    private void commit(Document instance, List<Map<String, Object>> commands) {
-                        @SuppressWarnings("unchecked")
-                        List<Object> outbox = new ArrayList<>((List<Object>) instance.getOrDefault("outbox", new ArrayList<>()));
-                        outbox.addAll(commands);
-                        instance.put("outbox", outbox);
-                        save(instance);
-                        dispatch(instance);
+                    /**
+                     * 0006 section 5: state, timers, position and retirement land with this step's commands in one guarded
+                     * update on a live instance. An event step needs a stored position below its own and may create the
+                     * record; a timer step needs the position it was computed from and the arming it fired. Only the new commands are appended: the outbox, its count,
+                     * the parked mark, the halt and the step counts belong to other lanes. False on a guard miss.
+                     */
+                    @SuppressWarnings("unchecked")
+                    private boolean commit(Document instance, List<Map<String, Object>> commands, long guard, String timer, String armingId) {
+                        String key = String.valueOf(instance.get("_id"));
+                        Map<String, Object> timers = (Map<String, Object>) instance.get("timers");
+                        String due = nextDue(timers);
+                        boolean event = timer == null;
+                        // Only a live instance takes a step (a legacy halted false is live); a timer step also needs its arming.
+                        Criteria filter = Criteria.where("_id").is(key).and("halted").in(null, false);
+                        // A record without a position reads as NO_POSITION: null matches a missing or null position (R6-2 f).
+                        Criteria unset = Criteria.where("position").is(null);
+                        filter = event
+                                ? filter.orOperator(Criteria.where("position").lt(guard), unset)
+                                : filter.and("timers." + timer + ".armingId").is(armingId)
+                                        .orOperator(guard == NO_POSITION
+                                                ? new Criteria[] {Criteria.where("position").is(NO_POSITION), unset}
+                                                : new Criteria[] {Criteria.where("position").is(guard)});
+                        org.springframework.data.mongodb.core.query.Update update = new org.springframework.data.mongodb.core.query.Update()
+                                .set("state", instance.get("state"))
+                                .set("position", instance.get("position"))
+                                .set("retired", instance.get("retired"))
+                                .set("retiredAt", instance.get("retiredAt"))
+                                .set("timers", timers)
+                                .set("nextDue", due);
+                        if (commands.isEmpty()) {
+                            update.setOnInsert("outbox", new ArrayList<>());
+                        } else {
+                            update.push("outbox").each(commands.toArray());
+                        }
+                        update.setOnInsert("halted", null);
+                        org.springframework.data.mongodb.core.query.Query query = org.springframework.data.mongodb.core.query.Query.query(filter);
+                        com.mongodb.client.result.UpdateResult result;
+                        try {
+                            result = event ? mongo.upsert(query, update, COLLECTION) : mongo.updateFirst(query, update, COLLECTION);
+                        } catch (org.springframework.dao.DuplicateKeyException another) {
+                            // the upsert missed its guard on a record another worker already moved past this event
+                            return false;
+                        }
+                        if (result.getMatchedCount() == 0 && result.getUpsertedId() == null) {
+                            return false;
+                        }
+                        if (due != null) {
+                            wakeAt(Instant.parse(due).toEpochMilli());
+                        }
+                        return true;
+                    }
+
+                    // A step that goes through clears the count it read, unless another lane's strike replaced it meanwhile.
+                    private void forgive(String key, Object counted) {
+                        if (counted == null) {
+                            return;
+                        }
+                        mongo.getCollection(COLLECTION).updateOne(new Document("_id", key).append("failingStep", counted),
+                                new Document("$unset", new Document("stepFailures", "").append("failingStep", "")));
+                    }
+
+                    // The commands go out from the stored outbox, which may hold more than this lane's view; one owing nothing
+                    // in that view is left to the poll, which selects every instance with an owed command.
+                    private void dispatchIfOwed(String key, Document view, List<Map<String, Object>> commands) {
+                        if (commands.isEmpty() && view.get("outbox") instanceof List<?> owed && owed.isEmpty()) {
+                            return;
+                        }
+                        Document instance = stored(mongo.findById(key, Document.class, COLLECTION));
+                        if (instance != null) {
+                            dispatch(instance);
+                        }
                     }
 
                     // A stored 0 meant "no event applied yet" before this release: rewritten to -1 once, marked in
@@ -828,46 +942,44 @@ final class ProcessManagerEmitter {
                         String key = String.valueOf(instance.get("_id"));
                         boolean settled = false;
                         try {
-                            RuntimeException failure = null;
+                            Throwable failure = null;
                             try {
                                 while (!owed.isEmpty() && send(new LinkedHashMap<>((Map<String, Object>) owed.get(0)))) {
+                                    sent(key, ((Map<String, Object>) owed.get(0)).get("id"));
                                     owed.remove(0);
                                     instance.remove("failures");
                                 }
-                            } catch (RuntimeException e) {
+                            } catch (Throwable e) {
+                                // Any throwable of a send counts on the instance (R6-6); only a stop goes on to the caller.
+                                if (Failure.interruptedCause(e)) {
+                                    throw Failure.rethrow(e);
+                                }
                                 failure = e;
                             }
                             if (failure != null) {
-                                if (owed.size() != outbox.size()) {
-                                    instance.put("outbox", owed);
-                                    save(instance);
-                                }
                                 int failures = strikeCommand(key);
                                 instance.put("failures", failures);
                                 Map<String, Object> head = (Map<String, Object>) owed.get(0);
                                 if (failures >= Failure.DETERMINISTIC_ATTEMPTS) {
                                     log.error("CRITICAL: process manager {}: instance {} halted, its command {} failed {} times: {}",
-                                            ID, key, head.get("id"), failures, failure.toString());
+                                            ID, key, head.get("id"), failures, Failure.describe(failure));
                                     Map<String, Object> command = new java.util.LinkedHashMap<>();
                                     command.put("id", String.valueOf(head.get("id")));
                                     command.put("type", head.get("command"));
-                                    instance.put("halted", Registry.haltRecord(command, null, Failure.describe(failure), failures));
-                                    instance.put("outbox", owed);
-                                    save(instance);
+                                    Document halt = Registry.haltRecord(command, null, Failure.describe(failure), failures);
+                                    instance.put("halted", halt);
+                                    mongo.updateFirst(org.springframework.data.mongodb.core.query.Query.query(Criteria.where("_id").is(key)),
+                                            new org.springframework.data.mongodb.core.query.Update().set("halted", halt), COLLECTION);
                                     settled = true;
                                     return;
                                 }
                                 log.warn("process manager {}: instance {} could not send {} (failure {}/{}): {}", ID, key, head.get("id"),
-                                        failures, Failure.DETERMINISTIC_ATTEMPTS, failure.toString());
+                                        failures, Failure.DETERMINISTIC_ATTEMPTS, Failure.describe(failure));
                                 return;
-                            }
-                            if (owed.size() != outbox.size()) {
-                                instance.put("outbox", owed);
-                                save(instance);
                             }
                             settled = owed.isEmpty();
                         } finally {
-                            // Also when the write of the shorter outbox failed: the stored instance still owes.
+                            // Also when a write that pulls a sent command failed: the stored instance still owes.
                             if (settled) {
                                 backoff.remove(key);
                             } else {
@@ -879,6 +991,14 @@ final class ProcessManagerEmitter {
                                 wakeAt(failed[1]);
                             }
                         }
+                    }
+
+                    /** Blueprint R5-1: a sent command leaves the outbox in one atomic write, and only its own count goes with it. */
+                    private void sent(String key, Object commandId) {
+                        mongo.updateFirst(org.springframework.data.mongodb.core.query.Query.query(Criteria.where("_id").is(key)),
+                                new org.springframework.data.mongodb.core.query.Update().pull("outbox", new Document("id", commandId))
+                                        .unset("failures"),
+                                COLLECTION);
                     }
 
                     /** What the health route lists for this process manager: its halted instances. */
@@ -967,7 +1087,7 @@ final class ProcessManagerEmitter {
                             Thread.currentThread().interrupt();
                             return Long.MAX_VALUE;
                         } catch (java.util.concurrent.ExecutionException | RuntimeException e) {
-                            log.warn("process manager {}: timer poll failed: {}", ID, e.toString());
+                            log.warn("process manager {}: timer poll failed: {}", ID, Failure.describe(e));
                             return now + backoffMillis(++pollFailures);
                         }
                     }
@@ -1015,7 +1135,12 @@ final class ProcessManagerEmitter {
                         if (commands == null) {
                             return;
                         }
-                        commit(instance, stamped(commands, key, armingId));
+                        // A guard miss means another lane advanced, halted or fired the instance: this stale view fires nothing more.
+                        if (!commit(instance, stamped(commands, key, armingId), position, timerName, armingId)) {
+                            return;
+                        }
+                        forgive(key, instance.get("failingStep"));
+                        dispatchIfOwed(key, instance, commands);
                     }
 
                     private static void command(List<Map<String, Object>> commands, String name, int index, Map<String, Object> data) {

@@ -20,8 +20,8 @@ import org.junit.jupiter.api.Test;
 class EsdbProbeTest {
 
     private static final String NAME = "w3-opencqrs-t-esdb-probe";
-    private static final int PORT = 18866;
-    private static final int STRANGER_PORT = 18867;
+    private static final int PORT = Containers.freePort();
+    private static final int STRANGER_PORT = Containers.freePort();
 
     private static final String DRIVE = """
             package t.drive;

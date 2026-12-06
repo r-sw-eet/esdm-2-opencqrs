@@ -23,8 +23,8 @@ class KeyedSubscriptionsTest {
 
     private static final String ESDB = "w3-opencqrs-t-esdb";
     private static final String MONGO = "w3-opencqrs-t-mongo";
-    private static final int ESDB_PORT = 18870;
-    private static final int MONGO_PORT = 18871;
+    private static final int ESDB_PORT = Containers.freePort();
+    private static final int MONGO_PORT = Containers.freePort();
 
     private static final String DRIVE = """
             package t.drive;
@@ -41,6 +41,12 @@ class KeyedSubscriptionsTest {
                 public final Map<String, CountDownLatch> gates = new ConcurrentHashMap<>();
                 public final Map<String, CountDownLatch> deaf = new ConcurrentHashMap<>();
                 public final java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+                // name -> what the handler throws each time: an Error, or a checked exception thrown sneakily
+                public final Map<String, Throwable> throwing = new ConcurrentHashMap<>();
+                // names whose first call finds the lane interrupted (a stray interrupt) and fails with it
+                public final Set<String> stray = ConcurrentHashMap.newKeySet();
+                // names whose call leaves the lane's interrupt flag set and returns normally
+                public final Set<String> leavesInterrupt = ConcurrentHashMap.newKeySet();
                 public Drive(String id, String type) {
                     this.id = id;
                     this.type = type;
@@ -71,7 +77,22 @@ class KeyedSubscriptionsTest {
                     if (poison.contains(name)) {
                         throw new IllegalStateException("poison " + name);
                     }
+                    Throwable thrown = throwing.get(name);
+                    if (thrown != null) {
+                        Drive.<RuntimeException>sneaky(thrown);
+                    }
+                    if (stray.remove(name)) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("a driver saw the interrupt on " + name);
+                    }
                     handled.add(name);
+                    if (leavesInterrupt.contains(name)) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                @SuppressWarnings("unchecked")
+                private static <E extends Throwable> void sneaky(Throwable thrown) throws E {
+                    throw (E) thrown;
                 }
                 public static void install() {
                     Failure.pause = millis -> Thread.sleep(Math.min(millis, 20));
@@ -136,6 +157,84 @@ class KeyedSubscriptionsTest {
             }
             """;
 
+
+    /** The real HTTP client of a Store, with failures injected on its observe calls: a send or a body that breaks off. */
+    private static final String FLAKY = """
+            package t.drive;
+            import java.io.*;
+            import java.net.http.*;
+            import java.util.*;
+            import java.util.concurrent.*;
+            public final class FlakyHttp extends HttpClient {
+                private final HttpClient real;
+                // the next observe calls: "send"/"tls-send" fail the request, "body"/"tls-body" break the answer after a
+                // heartbeat (a plain or a TLS peer close), "handshake" fails as TLS that refused to start
+                public final Queue<String> next = new ConcurrentLinkedQueue<>();
+                public final java.util.concurrent.atomic.AtomicInteger observes = new java.util.concurrent.atomic.AtomicInteger();
+                public t.support.Store store;
+                FlakyHttp(HttpClient real) { this.real = real; }
+                public static FlakyHttp install(t.support.Store store) throws Exception {
+                    var field = t.support.Store.class.getDeclaredField("http");
+                    field.setAccessible(true);
+                    FlakyHttp flaky = new FlakyHttp((HttpClient) field.get(store));
+                    flaky.store = store;
+                    field.set(store, flaky);
+                    return flaky;
+                }
+                @Override public <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> handler)
+                        throws IOException, InterruptedException {
+                    String mode = request.uri().getPath().endsWith("/observe-events") ? next.poll() : null;
+                    if (mode != null) {
+                        observes.incrementAndGet();
+                    }
+                    switch (mode == null ? "" : mode) {
+                        case "send" -> throw new IOException("Broken pipe");
+                        case "tls-send" -> throw new javax.net.ssl.SSLException("Connection reset");
+                        case "handshake" -> throw new javax.net.ssl.SSLHandshakeException("PKIX path building failed");
+                        default -> { }
+                    }
+                    HttpResponse<T> answer = real.send(request, handler);
+                    if (!"body".equals(mode) && !"tls-body".equals(mode)) {
+                        return answer;
+                    }
+                    IOException cut = "tls-body".equals(mode)
+                            ? new javax.net.ssl.SSLException("closing inbound before receiving peer's close_notify")
+                            : new IOException("Connection closed by peer");
+                    InputStream broken = new SequenceInputStream(
+                            new ByteArrayInputStream("{\\"type\\":\\"heartbeat\\"}\\n".getBytes()), new InputStream() {
+                                @Override public int read() throws IOException { throw cut; }
+                            });
+                    @SuppressWarnings("unchecked") T body = (T) broken;
+                    return new HttpResponse<T>() {
+                        public int statusCode() { return 200; }
+                        public HttpRequest request() { return request; }
+                        public Optional<HttpResponse<T>> previousResponse() { return Optional.empty(); }
+                        public HttpHeaders headers() { return answer.headers(); }
+                        public T body() { return body; }
+                        public Optional<javax.net.ssl.SSLSession> sslSession() { return Optional.empty(); }
+                        public java.net.URI uri() { return request.uri(); }
+                        public HttpClient.Version version() { return answer.version(); }
+                    };
+                }
+                @Override public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+                    return real.sendAsync(request, handler);
+                }
+                @Override public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> handler,
+                        HttpResponse.PushPromiseHandler<T> push) {
+                    return real.sendAsync(request, handler, push);
+                }
+                @Override public Optional<java.net.CookieHandler> cookieHandler() { return real.cookieHandler(); }
+                @Override public Optional<java.time.Duration> connectTimeout() { return real.connectTimeout(); }
+                @Override public HttpClient.Redirect followRedirects() { return real.followRedirects(); }
+                @Override public Optional<java.net.ProxySelector> proxy() { return real.proxy(); }
+                @Override public javax.net.ssl.SSLContext sslContext() { return real.sslContext(); }
+                @Override public javax.net.ssl.SSLParameters sslParameters() { return real.sslParameters(); }
+                @Override public Optional<java.net.Authenticator> authenticator() { return real.authenticator(); }
+                @Override public HttpClient.Version version() { return real.version(); }
+                @Override public Optional<java.util.concurrent.Executor> executor() { return real.executor(); }
+            }
+            """;
+
     private static String url;
     private static MongoClient client;
     private static MongoDatabase database;
@@ -148,7 +247,7 @@ class KeyedSubscriptionsTest {
         url = Containers.esdb(ESDB, ESDB_PORT);
         client = MongoClients.create(Containers.mongo(MONGO, MONGO_PORT));
         database = client.getDatabase("runner");
-        runtime = RuntimeHarness.compile(false, Map.of("t.drive.Drive", DRIVE));
+        runtime = RuntimeHarness.compile(false, Map.of("t.drive.Drive", DRIVE, "t.drive.FlakyHttp", FLAKY));
         runtime.call("t.drive.Drive", "install");
         store = runtime.call("t.drive.Drive", "store", url, Containers.ESDB_TOKEN);
     }
@@ -367,7 +466,7 @@ class KeyedSubscriptionsTest {
         String id = "sub_unreachable_1";
         database.getCollection("subscriptions").insertOne(new Document("_id", id).append("id", id)
                 .append("state", "running").append("attempts", 0).append("position", 5L));
-        Object nowhere = runtime.call("t.drive.Drive", "store", "http://127.0.0.1:18879", Containers.ESDB_TOKEN);
+        Object nowhere = runtime.call("t.drive.Drive", "store", "http://127.0.0.1:" + Containers.freePort(), Containers.ESDB_TOKEN);
 
         run(definition(id, "io.t.unreachable"), nowhere);
 
@@ -506,6 +605,130 @@ class KeyedSubscriptionsTest {
                 .as("one more failure halts it").isEqualTo(1);
     }
 
+    // ---- blueprint R6-4: a subscription lane never dies silently ------------------------------------
+
+    /**
+     * Catches a lane killed by what its handler threw outside RuntimeException (an Error, a checked exception thrown
+     * sneakily): the event was never counted or closed, the cursor froze while the subscription said running.
+     */
+    @Test
+    void anErrorOrACheckedThrowableFromAHandlerHaltsAtTheThirdAndShows() {
+        String type = "io.t.throwable";
+        Object errors = definition("sub_throwable_error_1", type);
+        KeyedSubscriptionsTest.<Map<String, Throwable>>field(errors, "throwing").put("bad", new StackOverflowError("handler recursion"));
+        Object checked = definition("sub_throwable_checked_1", type);
+        KeyedSubscriptionsTest.<Map<String, Throwable>>field(checked, "throwing").put("bad", new java.io.IOException("checked, thrown sneakily"));
+        long first = append(type, event("k1", "first"));
+        long bad = append(type, event("k1", "bad"));
+
+        run(errors, store);
+        run(checked, store);
+
+        for (String id : List.of("sub_throwable_error_1", "sub_throwable_checked_1")) {
+            await(id + " halted", () -> "halted".equals(status(id).getString("state")));
+            Document halted = status(id);
+            assertThat(halted.getString("event_id")).isEqualTo(String.valueOf(bad));
+            assertThat(halted.getInteger("attempts")).isEqualTo(3);
+            await(id + " cursor before the bad event", () -> Long.valueOf(first).equals(cursor(id)));
+        }
+        assertThat(status("sub_throwable_error_1").getString("error")).contains("StackOverflowError");
+        assertThat(status("sub_throwable_checked_1").getString("error")).contains("IOException");
+        assertThat(KeyedSubscriptionsTest.<java.util.concurrent.atomic.AtomicInteger>field(checked, "calls").get())
+                .as("first once, bad three times").isEqualTo(4);
+    }
+
+    /** R6-7: catches a peer that closes or resets an established TLS connection counted towards a halt. */
+    @Test
+    void r6_7_aTlsPeerCloseOfTheFeedIsAnOutageNeverCounted() throws Exception {
+        String id = "sub_tls_close_1";
+        Object flaky = flakyStore();
+        next(flaky).addAll(List.of("tls-send", "tls-body", "tls-send", "tls-body"));
+
+        run(definition(id, "io.t.tls-close"), flaky.getClass().getField("store").get(flaky));
+
+        await("every injected failure read, or a halt",
+                () -> observes(flaky).get() == 4 || "halted".equals(status(id).getString("state")));
+        assertThat(status(id).get("failures")).as("a TLS close is never counted: " + status(id).toJson()).isNull();
+        await("running again", () -> "running".equals(status(id).getString("state")));
+    }
+
+    /** R6-7: catches TLS that refused to start (a handshake failure) taken for an outage and retried for ever. */
+    @Test
+    void r6_7_aTlsHandshakeFailureCountsAndHaltsAtTheThird() throws Exception {
+        String id = "sub_tls_handshake_1";
+        Object flaky = flakyStore();
+        next(flaky).addAll(List.of("handshake", "handshake", "handshake"));
+
+        run(definition(id, "io.t.tls-handshake"), flaky.getClass().getField("store").get(flaky));
+
+        await("halted", () -> "halted".equals(status(id).getString("state")));
+        assertThat(status(id).getInteger("attempts")).isEqualTo(3);
+        assertThat(status(id).getString("error")).contains("SSLHandshakeException");
+    }
+
+    private static Object flakyStore() throws Exception {
+        Object store = runtime.call("t.drive.Drive", "store", url, Containers.ESDB_TOKEN);
+        return runtime.type("t.drive.FlakyHttp").getMethod("install", runtime.type("t.support.Store")).invoke(null, store);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Queue<String> next(Object flaky) throws Exception {
+        return (java.util.Queue<String>) flaky.getClass().getField("next").get(flaky);
+    }
+
+    private static java.util.concurrent.atomic.AtomicInteger observes(Object flaky) {
+        try {
+            return (java.util.concurrent.atomic.AtomicInteger) flaky.getClass().getField("observes").get(flaky);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    /** R6-6: catches a thrown value whose text throws when read: the count and the halt escaped the failure rule. */
+    @Test
+    void r6_6_anUnreadableThrownValueHaltsAtTheThirdUnderTheFixedText() {
+        String type = "io.t.unreadable";
+        String id = "sub_unreadable_1";
+        Object definition = definition(id, type);
+        KeyedSubscriptionsTest.<Map<String, Throwable>>field(definition, "throwing").put("bad", new IllegalStateException() {
+            @Override
+            public String getMessage() {
+                throw new IllegalStateException("cannot read me");
+            }
+        });
+        append(type, event("k1", "bad"));
+
+        run(definition, store);
+
+        await("halted", () -> "halted".equals(status(id).getString("state")));
+        assertThat(status(id).getInteger("attempts")).isEqualTo(3);
+        assertThat(status(id).getString("error")).isEqualTo("unreadable error");
+    }
+
+    /**
+     * Catches a stray interrupt taken for the shutdown: the lane returned without closing its event (or ended on its
+     * next take), so the cursor froze while the subscription said running. It is transient and never counted.
+     */
+    @Test
+    void aStrayInterruptIsTransientTheEventIsRetriedAndTheLaneGoesOn() {
+        String type = "io.t.stray";
+        String id = "sub_stray_1";
+        Object definition = definition(id, type);
+        KeyedSubscriptionsTest.<java.util.Set<String>>field(definition, "stray").add("interrupted");
+        KeyedSubscriptionsTest.<java.util.Set<String>>field(definition, "leavesInterrupt").add("leaves");
+        append(type, event("k1", "interrupted"));
+        append(type, event("k1", "leaves"));
+        long last = append(type, event("k1", "after"));
+
+        run(definition, store);
+
+        await("caught up", () -> Long.valueOf(last).equals(cursor(id)));
+        assertThat(handled(definition)).containsExactly("interrupted", "leaves", "after");
+        await("running", () -> "running".equals(status(id).getString("state")));
+        assertThat(status(id).get("failures")).as("a stray interrupt is never counted")
+                .satisfiesAnyOf(failures -> assertThat(failures).isNull(), failures -> assertThat((Document) failures).isEmpty());
+    }
+
     /** Catches a cursor saved only when the pass ends, or lost for good once its record is gone. */
     @Test
     void theCursorIsSavedWhileRunningAndAgainAfterItsRecordWasDeleted() {
@@ -581,5 +804,28 @@ class KeyedSubscriptionsTest {
         assertThat(runtime.call("t.support.Ops", "opsRetry", registry(), "sub_deaf_1")).isEqualTo(0);
         await("caught up after the repair", () -> Long.valueOf(late).equals(cursor("sub_deaf_1")));
         assertThat(handled(definition)).contains("broken", "late");
+    }
+
+    /**
+     * Catches an outage counted towards a halt: the store's transport failing with a bare IOException (a broken pipe on
+     * the request, a connection closed under the answer) was read as a fatal failure, counted, and kept a quiet feed retrying.
+     */
+    @Test
+    void aBareIoFailureOfTheFeedIsAnOutageNeverCounted() throws Exception {
+        String id = "sub_bare_io_1";
+        Object flakyStore = runtime.call("t.drive.Drive", "store", url, Containers.ESDB_TOKEN);
+        Object flaky = runtime.type("t.drive.FlakyHttp").getMethod("install", runtime.type("t.support.Store")).invoke(null, flakyStore);
+        @SuppressWarnings("unchecked")
+        java.util.Queue<String> next = (java.util.Queue<String>) flaky.getClass().getField("next").get(flaky);
+        java.util.concurrent.atomic.AtomicInteger observes =
+                (java.util.concurrent.atomic.AtomicInteger) flaky.getClass().getField("observes").get(flaky);
+        next.addAll(List.of("send", "body", "send", "body"));
+
+        run(definition(id, "io.t.bare-io"), flakyStore);
+
+        await("every injected failure read, or a halt", () -> observes.get() == 4 || "halted".equals(status(id).getString("state")));
+        assertThat(status(id).get("failures")).as("an outage is never counted: " + status(id).toJson()).isNull();
+        await("running again", () -> "running".equals(status(id).getString("state")));
+        assertThat(status(id).getInteger("attempts")).isZero();
     }
 }

@@ -22,7 +22,7 @@ import org.junit.jupiter.api.Test;
 class BoundaryReadsTest {
 
     private static final String NAME = "w3-opencqrs-t-esdb";
-    private static final int PORT = 18870;
+    private static final int PORT = Containers.freePort();
 
     private static final String DRIVE = """
             package t.drive;

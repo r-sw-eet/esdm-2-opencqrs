@@ -20,6 +20,9 @@ public final class Failure {
         FATAL
     }
 
+    /** The text of a thrown value that cannot be read (its text, its kind or its cause throws): counted as fatal. */
+    public static final String UNREADABLE_ERROR = "unreadable error";
+
     /** Failures that are not transient before the subscription halts. */
     public static final int DETERMINISTIC_ATTEMPTS = 3;
 
@@ -64,6 +67,9 @@ public final class Failure {
 
     /** The store's own answer decides first, then the cause chain's types; anything unknown counts. */
     public static Kind classify(Throwable failure) {
+        if (unreadable(failure)) {
+            return Kind.FATAL;
+        }
         Kind said = Store.classify(failure);
         if (said != null) {
             return said;
@@ -158,21 +164,65 @@ public final class Failure {
     }
 
     static Throwable next(Throwable cause) {
-        return cause.getCause() == cause ? null : cause.getCause();
+        try {
+            Throwable deeper = cause.getCause();
+            return deeper == cause ? null : deeper;
+        } catch (Throwable unreadable) {
+            return null;
+        }
     }
 
+    /** A thrown value whose text, kind or cause throws when read; reading it again must not escape the count. */
+    public static boolean unreadable(Throwable failure) {
+        try {
+            int depth = 0;
+            for (Throwable cause = failure; cause != null && depth++ < 32; ) {
+                String.valueOf(cause.getMessage());
+                String.valueOf(cause.toString());
+                Throwable deeper = cause.getCause();
+                cause = deeper == cause ? null : deeper;
+            }
+            return false;
+        } catch (Throwable inspection) {
+            return true;
+        }
+    }
+
+    /** The throwable for a log line, or null when the logger could not read it either. */
+    public static Throwable loggable(Throwable failure) {
+        return unreadable(failure) ? null : failure;
+    }
+
+    /** Throws any throwable unchanged, a checked one too: a stop or a transient failure goes on to the lane as it came. */
+    @SuppressWarnings("unchecked")
+    public static <E extends Throwable> RuntimeException rethrow(Throwable failure) throws E {
+        throw (E) failure;
+    }
+
+    /**
+     * The failure is, or the thread carries, an interrupt or a stop. Only the caller knows whether that is its own
+     * shutdown; anything else is a stray interrupt and transient (a subscription retries the event).
+     */
     static boolean interrupted(Throwable failure) {
+        return interruptedCause(failure) || Thread.currentThread().isInterrupted();
+    }
+
+    /** An interrupt or a stop somewhere in the chain: never counted; the lane decides whether it is the shutdown. */
+    public static boolean interruptedCause(Throwable failure) {
         for (Throwable cause = failure; cause != null; cause = next(cause)) {
             if (cause instanceof InterruptedException || cause instanceof Stopped
                     || cause.getClass().getSimpleName().equals("ClientInterruptedException")) {
                 return true;
             }
         }
-        return Thread.currentThread().isInterrupted();
+        return false;
     }
 
     /** The failure and, when a deeper cause exists, that cause too: a refused append must not read as a lost race. */
     public static String describe(Throwable failure) {
+        if (unreadable(failure)) {
+            return UNREADABLE_ERROR;
+        }
         Throwable root = failure;
         for (Throwable cause = next(failure); cause != null; cause = next(cause)) {
             root = cause;
@@ -224,7 +274,8 @@ public final class Failure {
         while (true) {
             try {
                 return new Result<>(Outcome.DONE, step.get());
-            } catch (RuntimeException | Error failure) {
+            } catch (Throwable failure) {
+                // Any throwable counts, a sneaky checked one too; an interrupt goes to the caller, who knows if it stops.
                 if (interrupted(failure)) {
                     throw failure;
                 }
@@ -239,7 +290,7 @@ public final class Failure {
                 } else if (attempts >= DETERMINISTIC_ATTEMPTS) {
                     registry.halt(id, event, describe(failure), attempts);
                     log.error("CRITICAL: subscription {} halted at event {} ({}) after {} attempts; repair it with"
-                            + " ops retry or ops skip", id, event.id(), event.type(), attempts, failure);
+                            + " ops retry or ops skip", id, event.id(), event.type(), attempts, loggable(failure));
                     return new Result<>(Outcome.HALTED, null);
                 } else {
                     delay = delay(attempts);
@@ -288,7 +339,8 @@ public final class Failure {
      */
     /** A read failure that only says the store was out of reach or ended the stream: shown, never counted. */
     public static boolean outage(Throwable failure) {
-        return classify(failure) == Kind.TRANSIENT || closedByStore(failure);
+        // A read interrupted while the pass goes on was not the shutdown, which never reaches the count.
+        return classify(failure) == Kind.TRANSIENT || closedByStore(failure) || interruptedCause(failure);
     }
 
     public static long readOrHalt(Registry registry, String id, Registry.EventRef cursor, Throwable failure, int transients) {
@@ -305,7 +357,7 @@ public final class Failure {
         if (attempts >= DETERMINISTIC_ATTEMPTS) {
             registry.halt(id, cursor, describe(failure), attempts);
             log.error("CRITICAL: subscription {} halted reading after {} after {} attempts; repair it with ops retry",
-                    id, cursor.id(), attempts, failure);
+                    id, cursor.id(), attempts, loggable(failure));
             return -1;
         }
         long delay = delay(attempts);

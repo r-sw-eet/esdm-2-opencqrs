@@ -1,23 +1,34 @@
 package io.github.rsweet.esdm2opencqrs.adapter.opencqrs;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-/** Real stores for the tests: one docker container per store, on a fixed loopback port, removed afterwards. */
+/** Real stores for the tests: one docker container per store, on a loopback port free at run time, removed afterwards. */
 final class Containers {
 
     static final String ESDB_TOKEN = "test-token-for-the-runtime-tests-only";
     static final String ESDB_IMAGE = "thenativeweb/eventsourcingdb:1.3.0";
     static final String MONGO_IMAGE = "mongo:7";
     static final String POSTGRES_IMAGE = "postgres:17";
+
+    private static final int FIRST_PORT = 20000;
+    private static final Set<Integer> HANDED_OUT = new HashSet<>();
+    private static final Random RANDOM = new Random();
 
     private Containers() {}
 
@@ -140,6 +151,34 @@ final class Containers {
             }
         }
         throw new IllegalStateException("store not ready in 120 s", last);
+    }
+
+    /** A free loopback port below the ephemeral range, so no outgoing connection takes it while a container is stopped. */
+    static synchronized int freePort() {
+        for (int tries = 0; tries < 1000; tries++) {
+            int port = FIRST_PORT + RANDOM.nextInt(ephemeralStart() - FIRST_PORT);
+            if (HANDED_OUT.contains(port)) {
+                continue;
+            }
+            try (ServerSocket socket = new ServerSocket(port, 1, InetAddress.getLoopbackAddress())) {
+                HANDED_OUT.add(port);
+                return port;
+            } catch (IOException taken) {
+                // in use, try another
+            }
+        }
+        throw new IllegalStateException("no free loopback port below the ephemeral range");
+    }
+
+    private static int ephemeralStart() {
+        try {
+            // readString trusts the size /proc reports and returns a truncated line; a line reader does not.
+            String range = Files.readAllLines(Path.of("/proc/sys/net/ipv4/ip_local_port_range")).getFirst();
+            int start = Integer.parseInt(range.strip().split("\\s+")[0]);
+            return Math.max(start, FIRST_PORT + 1000);
+        } catch (IOException | RuntimeException e) {
+            return 32768;
+        }
     }
 
     static boolean portOpen(int port) {

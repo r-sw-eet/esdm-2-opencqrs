@@ -23,7 +23,7 @@ import tools.jackson.databind.json.JsonMapper;
 class OpsCliTest {
 
     private static final String NAME = "w3-opencqrs-t-mongo";
-    private static final int PORT = 18871;
+    private static final int PORT = Containers.freePort();
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
     private static MongoClient client;

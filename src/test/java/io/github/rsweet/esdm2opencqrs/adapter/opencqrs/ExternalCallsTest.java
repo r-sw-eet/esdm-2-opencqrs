@@ -19,7 +19,7 @@ import org.junit.jupiter.api.Test;
 /** Outbound calls of the emitted runtime against a local HTTP receiver: the idempotency key and failures that reach the rule. */
 class ExternalCallsTest {
 
-    private static final int PORT = 18876;
+    private static final int PORT = Containers.freePort();
 
     private static final String DRIVE = """
             package t.drive;

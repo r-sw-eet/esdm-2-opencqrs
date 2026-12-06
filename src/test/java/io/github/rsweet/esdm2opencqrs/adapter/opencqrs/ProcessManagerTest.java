@@ -1,6 +1,7 @@
 package io.github.rsweet.esdm2opencqrs.adapter.opencqrs;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -29,8 +30,8 @@ class ProcessManagerTest {
 
     private static final String ESDB = "w3-opencqrs-t-esdb";
     private static final String MONGO = "w3-opencqrs-t-mongo";
-    private static final int ESDB_PORT = 18870;
-    private static final int MONGO_PORT = 18871;
+    private static final int ESDB_PORT = Containers.freePort();
+    private static final int MONGO_PORT = Containers.freePort();
     private static final Instant LONG_AGO = Instant.parse("2020-01-01T00:00:00Z");
 
     private static final String ROUTER = """
@@ -67,6 +68,44 @@ class ProcessManagerTest {
                     }
                     return super.save(object, collection);
                 }
+                // Another lane's write that lands between a step's read of the instance and its commit.
+                public volatile Runnable afterRead;
+                public volatile int readsBeforeInterloper;
+                // Changes every instance read, as a step would find it.
+                public volatile java.util.function.Consumer<Document> tamper;
+                // Writes around every read, for a lane that keeps losing its guard.
+                public volatile Runnable beforeEveryRead;
+                public volatile Runnable afterEveryRead;
+                @Override
+                public <T> T findById(Object id, Class<T> type, String collection) {
+                    Runnable before = beforeEveryRead;
+                    if (before != null) {
+                        before.run();
+                    }
+                    T found = super.findById(id, type, collection);
+                    java.util.function.Consumer<Document> change = tamper;
+                    if (change != null && found instanceof Document doc) {
+                        change.accept(doc);
+                    }
+                    Runnable after = afterEveryRead;
+                    if (after != null) {
+                        after.run();
+                    }
+                    Runnable interloper = afterRead;
+                    if (interloper != null && readsBeforeInterloper-- <= 0) {
+                        afterRead = null;
+                        interloper.run();
+                    }
+                    return found;
+                }
+                @Override
+                public com.mongodb.client.result.UpdateResult updateFirst(Query query,
+                        org.springframework.data.mongodb.core.query.UpdateDefinition update, String collection) {
+                    if (crashOn.test(update.getUpdateObject())) {
+                        throw new IllegalStateException("the process died before this write");
+                    }
+                    return super.updateFirst(query, update, collection);
+                }
                 @Override
                 public <T> List<T> find(Query query, Class<T> type, String collection) {
                     finds.incrementAndGet();
@@ -95,6 +134,8 @@ class ProcessManagerTest {
                                     new com.opencqrs.esdb.client.ClientException.HttpException.HttpClientException(
                                             "HTTP client request error: Failure[statusCode=409, error=schema conflict: payload]", 409));
                             case "bug" -> throw new IllegalArgumentException("no handler takes this command");
+                            case "error" -> throw new AssertionError("a bug in a send");
+                            case "unreadable" -> throw (RuntimeException) thrown("unreadable");
                             default -> {
                                 Map<String, Object> data = new LinkedHashMap<>();
                                 data.put("payload", Map.of());
@@ -123,6 +164,27 @@ class ProcessManagerTest {
                 }
                 public static Subscription.Event raw(String id, String type, String subject, java.time.Instant time) {
                     return new Subscription.Event(id, type, subject, time, Map.of());
+                }
+                // A state value whose comparison throws what it is told to: a step that throws anything.
+                public static final class Thrower {
+                    private final String kind;
+                    public Thrower(String kind) { this.kind = kind; }
+                    @Override public boolean equals(Object other) { throw PmProbe.<RuntimeException>sneaky(thrown(kind)); }
+                    @Override public int hashCode() { return 1; }
+                }
+                public static Throwable thrown(String kind) {
+                    return switch (kind) {
+                        case "error" -> new AssertionError("a bug in a step");
+                        case "stop" -> new Failure.Stopped("the app shuts down");
+                        case "unreadable" -> new IllegalStateException() {
+                            @Override public String getMessage() { throw new IllegalStateException("cannot read me"); }
+                        };
+                        default -> new IllegalStateException(kind);
+                    };
+                }
+                @SuppressWarnings("unchecked")
+                static <E extends Throwable> RuntimeException sneaky(Throwable thrown) throws E {
+                    throw (E) thrown;
                 }
                 public static void noPauses() {
                     Failure.pause = millis -> {};
@@ -260,9 +322,38 @@ class ProcessManagerTest {
                     .map(d -> ((Number) d.get("position")).longValue()).into(new java.util.ArrayList<>());
         }
 
+        /** Runs {@code write} once, right after the next read of an instance, as another lane would. */
+        void interleave(Runnable write) throws Exception {
+            interleave(0, write);
+        }
+
+        /** Runs {@code write} once, right after the read that follows {@code skipped} reads. */
+        void interleave(int skipped, Runnable write) throws Exception {
+            mongo.getClass().getField("readsBeforeInterloper").set(mongo, skipped);
+            mongo.getClass().getField("afterRead").set(mongo, write);
+        }
+
+        /** Writes around every read until cleared with nulls. */
+        void aroundEveryRead(Runnable before, Runnable after) throws Exception {
+            mongo.getClass().getField("beforeEveryRead").set(mongo, before);
+            mongo.getClass().getField("afterEveryRead").set(mongo, after);
+        }
+
+        /** Every later read of instance {@code key} finds a state whose outcome throws {@code kind} when compared. */
+        void throwingState(String key, String kind) throws Exception {
+            Object thrower = app.type("app." + example + ".support.PmProbe$Thrower").getConstructor(String.class).newInstance(kind);
+            java.util.function.Consumer<Document> change = doc -> {
+                if (key.equals(doc.get("_id")) && doc.get("state") instanceof Map<?, ?> state) {
+                    @SuppressWarnings("unchecked") Map<String, Object> writable = (Map<String, Object>) state;
+                    writable.put("outcome", thrower);
+                }
+            };
+            mongo.getClass().getField("tamper").set(mongo, change);
+        }
+
         void dieBeforeTheOutboxIsCleared(boolean die) throws Exception {
-            java.util.function.Predicate<Document> emptied =
-                    doc -> die && doc.get("outbox") instanceof List<?> outbox && outbox.isEmpty();
+            java.util.function.Predicate<Document> emptied = doc -> die
+                    && (doc.get("outbox") instanceof List<?> outbox && outbox.isEmpty() || doc.containsKey("$pull"));
             mongo.getClass().getField("crashOn").set(mongo, emptied);
         }
 
@@ -594,6 +685,307 @@ class ProcessManagerTest {
         assertThat(restarted.sent()).as("the restarted process finds the command's event and does not send it").hasSize(1);
         assertThat(restarted.outbox("c1")).isEmpty();
             }
+
+    // ---- blueprint R6-1: a step commit writes only its own fields, guarded by position -------------
+
+    @SuppressWarnings("unchecked")
+    private static List<Object> outboxIds(Pm pm, String key) throws Exception {
+        return pm.outbox(key).stream().map(entry -> ((Map<String, Object>) entry).get("id")).toList();
+    }
+
+    /** Catches a whole-record step write: it dropped a command another lane queued and put back one already sent. */
+    @Test
+    void aStaleEventStepNeitherDropsAQueuedCommandNorResendsASentOne() throws Exception {
+        Pm library = Pm.library();
+        library.mode("race");
+        library.feed("LoanOpenedEvent", "library.loan.loan-opened", "1", LONG_AGO, Map.of("id", "w1", "copyId", "copy-1",
+                "readerId", "reader-1", "email", "r@example.org", "title", "A title", "dueAt", "2099-01-15T00:00:00Z",
+                "remindAt", "2099-01-12T00:00:00Z", "status", "open"));
+        library.feed("LoanOverdueEvent", "library.loan.loan-overdue", "2", LONG_AGO, Map.of("id", "w1", "status", "overdue"));
+        @SuppressWarnings("unchecked")
+        Document queued = new Document((Map<String, Object>) library.outbox("w1").getFirst());
+        Object sent = queued.get("id");
+        queued.put("id", "loan-watch:w1:other:0");
+        var instances = database.getCollection(library.collection());
+        library.interleave(() -> {
+            // the dispatch lane sent the head, and another worker's step queued a command
+            instances.updateOne(new Document("_id", "w1"), new Document("$pull", new Document("outbox", new Document("id", sent))));
+            instances.updateOne(new Document("_id", "w1"), new Document("$push", new Document("outbox", queued)));
+        });
+
+        library.feed("HoldPlacedEvent", "library.loan.hold-placed", "3", LONG_AGO, Map.of("id", "w1", "heldFor", "reader-9"));
+
+        assertThat(library.doc("w1").get("position")).as("the event step landed").isEqualTo(3L);
+        assertThat(outboxIds(library, "w1")).as("the queued command stays, the sent one does not come back")
+                .containsExactly("loan-watch:w1:other:0");
+    }
+
+    /** Blueprint R5-1: catches a dispatch lane that saved its whole stale record and dropped a command queued meanwhile. */
+    @Test
+    void aSentCommandLeavesTheOutboxWithoutDroppingOneQueuedMeanwhile() throws Exception {
+        Pm library = Pm.library();
+        library.mode("race");
+        library.feed("LoanOpenedEvent", "library.loan.loan-opened", "1", LONG_AGO, Map.of("id", "w5", "copyId", "copy-1",
+                "readerId", "reader-1", "email", "r@example.org", "title", "A title", "dueAt", "2099-01-15T00:00:00Z",
+                "remindAt", "2099-01-12T00:00:00Z", "status", "open"));
+        library.feed("LoanOverdueEvent", "library.loan.loan-overdue", "2", LONG_AGO, Map.of("id", "w5", "status", "overdue"));
+        @SuppressWarnings("unchecked")
+        Document queued = new Document((Map<String, Object>) library.outbox("w5").getFirst());
+        queued.put("id", "loan-watch:w5:other:0");
+        var instances = database.getCollection(library.collection());
+        library.interleave(() -> instances.updateOne(new Document("_id", "w5"), new Document("$push", new Document("outbox", queued))));
+        library.mode("accept");
+        library.forgetBackoff();
+
+        library.tick();
+
+        assertThat(library.sent()).as("the head went out").hasSize(1);
+        assertThat(outboxIds(library, "w5")).as("the command queued meanwhile is still owed").containsExactly("loan-watch:w5:other:0");
+    }
+
+    /** Catches a whole-record step write that un-halts an instance another lane halted meanwhile. */
+    @Test
+    void aStaleEventStepLeavesAHaltAlone() throws Exception {
+        Pm trials = Pm.trials();
+        trials.trialStarted("w2", "1", Instant.parse("2099-01-01T00:00:00Z"));
+        var instances = database.getCollection(trials.collection());
+        trials.interleave(() -> instances.updateOne(new Document("_id", "w2"), new Document("$set", new Document("halted",
+                new Document("error", "x").append("command", null).append("event", null).append("attempts", 3)
+                        .append("since", "2026-01-01T00:00:00.000Z")))));
+
+        trials.feed("SubscribedEvent", "trials.account.subscribed", "2", LONG_AGO, Map.of("id", "w2"));
+
+        assertThat(trials.halt("w2")).as("the halt another lane wrote is kept").isNotNull();
+    }
+
+    /** Catches a first event's step that replaced the record another worker created for the same event. */
+    @Test
+    void aFirstEventAnotherWorkerAppliedIsNotWrittenAgain() throws Exception {
+        Pm trials = Pm.trials();
+        var instances = database.getCollection(trials.collection());
+        trials.interleave(() -> instances.insertOne(new Document("_id", "w3")
+                .append("state", new Document("id", "w3").append("paid", true)).append("position", 1L).append("retired", false)
+                .append("retiredAt", null).append("timers", new Document()).append("nextDue", null)
+                .append("outbox", List.of(new Document("id", "trial-expiry:w3:other:0").append("command", "move-to-free-plan")
+                        .append("type", "trials.account.move-to-free-plan").append("data", new Document("id", "w3"))))
+                .append("halted", null)));
+        trials.mode("race");
+
+        trials.trialStarted("w3", "1", Instant.parse("2099-01-01T00:00:00Z"));
+
+        assertThat(outboxIds(trials, "w3")).as("the other worker's step is kept").containsExactly("trial-expiry:w3:other:0");
+        assertThat(trials.doc("w3").get("timers")).as("and not overwritten by this one").isEqualTo(new Document());
+    }
+
+    /** Catches a timer step committed over a newer instance: it moved the position back and queued from a stale view. */
+    @Test
+    void aTimerStepOnAStaleViewFiresNothing() throws Exception {
+        Pm trials = Pm.trials();
+        trials.mode("race");
+        trials.trialStarted("w4", "1");
+        String armingId = ((Document) ((Document) trials.doc("w4").get("timers")).get("trial-end")).getString("armingId");
+        var instances = database.getCollection(trials.collection());
+        trials.interleave(() -> instances.updateOne(new Document("_id", "w4"), new Document("$set",
+                new Document("position", 2L).append("state.outcome", "subscribed").append("retired", true).append("retiredAt", 2L))));
+
+        trials.invoke("onTimer", "w4", "trial-end", armingId, LONG_AGO.toEpochMilli());
+
+        Document doc = trials.doc("w4");
+        assertThat(doc.get("position")).as("the newer step stays").isEqualTo(2L);
+        assertThat(doc.get("retired")).isEqualTo(true);
+        assertThat(outboxIds(trials, "w4")).as("nothing fired from the stale view").isEmpty();
+        assertThat(trials.attempts()).isZero();
+    }
+
+    // ---- blueprint R6-2 and R6-3: guards every target copies; no lane writes the whole record -------
+
+    private static final Document HALT = new Document("error", "x").append("command", null).append("event", null)
+            .append("attempts", 3).append("since", "2026-01-01T00:00:00.000Z");
+
+    /** R6-2 (a): catches an event step committed on an instance another lane halted after the step read it. */
+    @Test
+    void anEventStepOnAnInstanceHaltedMeanwhileParksInsteadOfApplying() throws Exception {
+        Pm trials = Pm.trials();
+        trials.trialStarted("g1", "1", Instant.parse("2099-01-01T00:00:00Z"));
+        var instances = database.getCollection(trials.collection());
+        trials.interleave(() -> instances.updateOne(new Document("_id", "g1"), new Document("$set", new Document("halted", HALT))));
+
+        trials.feed("SubscribedEvent", "trials.account.subscribed", "2", LONG_AGO, Map.of("id", "g1"));
+
+        assertThat(trials.doc("g1").get("position")).as("no step on a halted instance").isEqualTo(1L);
+        assertThat(trials.inbox("g1")).as("the event waits behind the halt").containsExactly(2L);
+        assertThat(trials.doc("g1").get("parked")).isEqualTo(true);
+    }
+
+    /** R6-2 (a): catches a timer step committed on an instance another lane halted after the step read it. */
+    @Test
+    void aTimerStepOnAnInstanceHaltedMeanwhileFiresNothing() throws Exception {
+        Pm trials = Pm.trials();
+        trials.mode("race");
+        trials.trialStarted("g2", "1");
+        String armingId = ((Document) ((Document) trials.doc("g2").get("timers")).get("trial-end")).getString("armingId");
+        var instances = database.getCollection(trials.collection());
+        trials.interleave(() -> instances.updateOne(new Document("_id", "g2"), new Document("$set", new Document("halted", HALT))));
+
+        trials.invoke("onTimer", "g2", "trial-end", armingId, LONG_AGO.toEpochMilli());
+
+        assertThat(outboxIds(trials, "g2")).as("nothing queued on a halted instance").isEmpty();
+        assertThat(((Document) trials.doc("g2").get("timers")).get("trial-end")).as("the timer stays armed").isNotNull();
+    }
+
+    /** R6-2 (b): catches two workers firing the same due timer: a timer step does not move the position, so both matched. */
+    @Test
+    void aTimerAnotherWorkerFiredMeanwhileIsNotQueuedTwice() throws Exception {
+        Pm trials = Pm.trials();
+        trials.mode("race");
+        trials.trialStarted("g3", "1");
+        String armingId = ((Document) ((Document) trials.doc("g3").get("timers")).get("trial-end")).getString("armingId");
+        var instances = database.getCollection(trials.collection());
+        Document fired = new Document("id", "trial-expiry:g3:" + armingId + ":0").append("command", "move-to-free-plan")
+                .append("type", "trials.account.move-to-free-plan").append("data", new Document("id", "g3"));
+        trials.interleave(() -> instances.updateOne(new Document("_id", "g3"), new Document("$unset", new Document("timers.trial-end", ""))
+                .append("$push", new Document("outbox", fired))));
+
+        trials.invoke("onTimer", "g3", "trial-end", armingId, LONG_AGO.toEpochMilli());
+
+        assertThat(outboxIds(trials, "g3")).as("the other worker's firing only").containsExactly("trial-expiry:g3:" + armingId + ":0");
+    }
+
+    /** R6-2 (f): catches a timer guard that matches position -1 alone, stranding the timers of a record stored without one. */
+    @Test
+    void r6_2f_aTimerOfARecordStoredWithoutAPositionFiresOnce() throws Exception {
+        Pm trials = Pm.trials();
+        trials.mode("race");
+        trials.trialStarted("np1", "1");
+        String armingId = ((Document) ((Document) trials.doc("np1").get("timers")).get("trial-end")).getString("armingId");
+        database.getCollection(trials.collection()).updateOne(new Document("_id", "np1"), new Document("$unset", new Document("position", "")));
+
+        trials.invoke("onTimer", "np1", "trial-end", armingId, LONG_AGO.toEpochMilli());
+        trials.invoke("onTimer", "np1", "trial-end", armingId, LONG_AGO.toEpochMilli());
+
+        assertThat(outboxIds(trials, "np1")).as("fired exactly once").containsExactly("trial-expiry:np1:" + armingId + ":0");
+        assertThat(((Document) trials.doc("np1").get("timers")).get("trial-end")).as("the timer is spent").isNull();
+    }
+
+    /** R6-2 (c): catches an event step that rereads for ever while other lanes keep moving the instance. */
+    @Test
+    void anEventStepThatKeepsLosingItsGuardFailsTransientAfterSixteenRaces() throws Exception {
+        Pm trials = Pm.trials();
+        trials.trialStarted("g4", "1", Instant.parse("2099-01-01T00:00:00Z"));
+        var instances = database.getCollection(trials.collection());
+        AtomicInteger reads = new AtomicInteger();
+        trials.aroundEveryRead(
+                () -> instances.updateOne(new Document("_id", "g4"), new Document("$set", new Document("position", 1L))),
+                () -> {
+                    reads.incrementAndGet();
+                    instances.updateOne(new Document("_id", "g4"), new Document("$set", new Document("position", 5L)));
+                });
+        Throwable failure;
+        try {
+            failure = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(20), () -> {
+                try {
+                    trials.feed("SubscribedEvent", "trials.account.subscribed", "2", LONG_AGO, Map.of("id", "g4"));
+                    return null;
+                } catch (RuntimeException e) {
+                    return e;
+                }
+            });
+        } finally {
+            trials.aroundEveryRead(null, null);
+        }
+
+        assertThat(failure).as("the step gives up").isNotNull();
+        assertThat(trials.app().call("app.trials.support.Failure", "classify", failure).toString()).as("as a transient failure")
+                .isEqualTo("TRANSIENT");
+        assertThat(reads.get()).as("after COMMIT_RACES rereads").isEqualTo(16);
+        assertThat(trials.doc("g4")).as("a lost race is never counted").doesNotContainKeys("stepFailures", "failingStep");
+    }
+
+    /** R6-3 forgive: catches a passed step that cleared a count another lane's strike wrote after the step read the record. */
+    @Test
+    void aPassedStepForgivesOnlyTheCountItRead() throws Exception {
+        Pm trials = Pm.trials();
+        var instances = database.getCollection(trials.collection());
+        instances.insertOne(new Document("_id", "g5").append("state", new Document("id", "g5").append("plan", "pro").append("paid", true))
+                .append("position", 0L).append("retired", false).append("retiredAt", null).append("timers", new Document())
+                .append("nextDue", null).append("outbox", List.of()).append("halted", null)
+                .append("stepFailures", 2).append("failingStep", "timer:trial-end:a1"));
+        trials.interleave(() -> instances.updateOne(new Document("_id", "g5"),
+                new Document("$set", new Document("stepFailures", 1).append("failingStep", "timer:trial-end:a2"))));
+
+        trials.feed("SubscribedEvent", "trials.account.subscribed", "2", LONG_AGO, Map.of("id", "g5"));
+
+        Document g5 = trials.doc("g5");
+        assertThat(g5.get("position")).isEqualTo(2L);
+        assertThat(g5.get("failingStep")).as("the other lane's count stays").isEqualTo("timer:trial-end:a2");
+        assertThat(g5.get("stepFailures")).isEqualTo(1);
+    }
+
+    /** R6-3 drain: catches a drain that cleared the parked mark although an event was parked while it ran. */
+    @Test
+    void aDrainKeepsTheParkedMarkWhileTheInboxStillHoldsAnEvent() throws Exception {
+        Pm trials = Pm.trials();
+        trials.trialStarted("g6", "1", Instant.parse("2099-01-01T00:00:00Z"));
+        var instances = database.getCollection(trials.collection());
+        instances.updateOne(new Document("_id", "g6"), new Document("$set", new Document("halted", HALT)));
+        trials.feed("SubscribedEvent", "trials.account.subscribed", "2", LONG_AGO, Map.of("id", "g6"));
+        assertThat(trials.inbox("g6")).containsExactly(2L);
+        assertThat((int) trials.app().call("app.trials.support.Ops", "run", database,
+                new String[] {"retry-instance", "pm_trial_expiry_1", "g6"})).isZero();
+        var inbox = database.getCollection(trials.collection() + "_inbox");
+        // the drain's own reads come first; the third read is the replayed step's, when another worker parks event 3
+        trials.interleave(2, () -> {
+            inbox.insertOne(new Document("_id", "g6:3").append("instance", "g6").append("position", 3L).append("event",
+                    new Document("id", "3").append("position", 3L).append("type", "trials.account.subscribed").append("time", null)
+                            .append("data", new Document("id", "g6"))));
+            instances.updateOne(new Document("_id", "g6"), new Document("$set", new Document("parked", true)));
+        });
+
+        trials.tick();
+
+        assertThat(trials.doc("g6").get("position")).as("the inbox replayed").isIn(2L, 3L);
+        if (!trials.inbox("g6").isEmpty()) {
+            assertThat(trials.doc("g6").get("parked")).as("an inbox that holds an event keeps its mark").isEqualTo(true);
+        }
+    }
+
+    /** R6-3 ops skip: catches skip-instance writing back the whole outbox it read, dropping a command queued meanwhile. */
+    @Test
+    void opsSkipInstanceOnACommandPullsOnlyThatCommand() throws Exception {
+        Pm trials = Pm.trials();
+        trials.mode("bug");
+        trials.trialStarted("g7", "1");
+        for (int i = 0; i < 3; i++) {
+            trials.forgetBackoff();
+            trials.tick();
+        }
+        Document halted = trials.halt("g7");
+        assertThat(halted).isNotNull();
+        String commandId = ((Document) halted.get("command")).getString("id");
+        List<Document> updates = new java.util.concurrent.CopyOnWriteArrayList<>();
+        var settings = com.mongodb.MongoClientSettings.builder()
+                .applyConnectionString(new com.mongodb.ConnectionString("mongodb://127.0.0.1:" + MONGO_PORT))
+                .addCommandListener(new com.mongodb.event.CommandListener() {
+                    @Override
+                    public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                        if (event.getCommandName().equals("update")) {
+                            event.getCommand().getArray("updates").forEach(update -> updates.add(Document.parse(update.asDocument().toJson())));
+                        }
+                    }
+                }).build();
+        try (MongoClient watched = MongoClients.create(settings)) {
+            int code = (int) trials.app().call("app.trials.support.Ops", "opsSkipInstance", watched.getDatabase(database.getName()),
+                    "pm_trial_expiry_1", "g7", commandId);
+            assertThat(code).isZero();
+        }
+
+        assertThat(updates).as("no write of the whole outbox")
+                .noneMatch(update -> ((Document) update.get("u")).get("$set") instanceof Document set && set.containsKey("outbox"));
+        assertThat(updates).as("the skipped command is pulled")
+                .anyMatch(update -> ((Document) update.get("u")).get("$pull") instanceof Document pull && pull.containsKey("outbox"));
+        assertThat(trials.outbox("g7")).isEmpty();
+        assertThat(trials.halt("g7")).isNull();
+    }
 
     private static String subject(Object command) throws Exception {
         return (String) command.getClass().getMethod("getSubject").invoke(command);
@@ -1125,5 +1517,79 @@ class ProcessManagerTest {
         assertThat(l1.get("nextDue")).isEqualTo(later);
         assertThat(l1.get("halted")).isNull();
         assertThat(l1).doesNotContainKeys("stepFailures", "failingStep");
+    }
+
+    // ---- blueprint R6-6: a step or send that throws anything counts on the instance; a stop goes to the lane ----
+
+    private static final Instant LATER = Instant.parse("2099-01-01T00:00:00Z");
+
+    /** R6-6: catches an Error from a step escaping to the subscription, which would count it there and halt every instance. */
+    @Test
+    void r6_6_aStepThatThrowsAnErrorHaltsItsInstanceOnly() throws Exception {
+        Pm trials = Pm.trials();
+        trials.trialStarted("t1", "1", LATER);
+        trials.throwingState("t1", "error");
+
+        trials.trialStarted("t1", "2", LATER);
+
+        Document halted = trials.halt("t1");
+        assertThat(halted).as("the instance halts on the step").isNotNull();
+        assertThat(halted.getInteger("attempts")).isEqualTo(3);
+        assertThat(halted.getString("error")).isEqualTo("AssertionError: a bug in a step");
+        trials.trialStarted("t2", "3", LATER);
+        assertThat(trials.doc("t2").get("position")).as("the other instances go on").isEqualTo(3L);
+    }
+
+    /** R6-6: catches a thrown value whose text throws when read, letting the count or the halt escape. */
+    @Test
+    void r6_6_aStepThatThrowsAnUnreadableValueHaltsWithTheFixedText() throws Exception {
+        Pm trials = Pm.trials();
+        trials.trialStarted("t3", "1", LATER);
+        trials.throwingState("t3", "unreadable");
+
+        trials.trialStarted("t3", "2", LATER);
+
+        Document halted = trials.halt("t3");
+        assertThat(halted).isNotNull();
+        assertThat(halted.getInteger("attempts")).isEqualTo(3);
+        assertThat(halted.getString("error")).isEqualTo("unreadable error");
+    }
+
+    /** R6-6: catches a stop raised inside a step counted on the instance instead of going to the lane. */
+    @Test
+    void r6_6_aStopInsideAStepGoesToTheLaneUncounted() throws Exception {
+        Pm trials = Pm.trials();
+        trials.trialStarted("t4", "1", LATER);
+        trials.throwingState("t4", "stop");
+
+        assertThatThrownBy(() -> trials.trialStarted("t4", "2", LATER)).hasMessageContaining("the app shuts down");
+
+        assertThat(trials.doc("t4").get("stepFailures")).as("a stop is never counted").isNull();
+        assertThat(trials.halt("t4")).isNull();
+    }
+
+    /** R6-6: catches an Error from a send escaping the dispatch: never counted, it was retried on every tick for ever. */
+    @Test
+    void r6_6_aSendThatThrowsAnErrorHaltsItsInstanceAfterThree() throws Exception {
+        Pm trials = Pm.trials();
+        trials.mode("error");
+        trials.trialStarted("t5", "1");
+
+        assertThat(sendUntilSettled(trials, "t5")).as("never a fourth send").isEqualTo(3);
+        Document halted = trials.halt("t5");
+        assertThat(halted).isNotNull();
+        assertThat(halted.getInteger("attempts")).isEqualTo(3);
+        assertThat(halted.getString("error")).isEqualTo("AssertionError: a bug in a send");
+    }
+
+    /** R6-6: catches a send failure whose text throws when read being counted under another error, or escaping. */
+    @Test
+    void r6_6_aSendThatThrowsAnUnreadableValueHaltsWithTheFixedText() throws Exception {
+        Pm trials = Pm.trials();
+        trials.mode("unreadable");
+        trials.trialStarted("t6", "1");
+
+        assertThat(sendUntilSettled(trials, "t6")).isEqualTo(3);
+        assertThat(trials.halt("t6").getString("error")).isEqualTo("unreadable error");
     }
 }

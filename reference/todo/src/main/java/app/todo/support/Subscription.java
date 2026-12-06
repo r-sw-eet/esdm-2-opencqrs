@@ -246,10 +246,11 @@ public final class Subscription {
                 }
             } catch (Halt | Failure.Stopped stopped) {
                 return stopped;
-            } catch (RuntimeException e) {
-                return halted.get() ? null : e;
             } catch (InterruptedException e) {
                 return e;
+            } catch (Throwable e) {
+                // an Error too: a feed thread that died would leave the pass waiting for an end that never comes
+                return halted.get() ? null : e;
             }
         }
 
@@ -333,9 +334,13 @@ public final class Subscription {
             return position > haltedAt.get();
         }
 
-        // Null when the pass is stopping; a status write that failed is retried like a transient failure.
+        /**
+         * Null only when the pass is stopping (shutdown, or a halt before this event). Anything else that escapes the
+         * rule, a stray interrupt or a failed status write, is transient: the event is tried again, never dropped.
+         */
         private Failure.Outcome handled(Registry.EventRef ref, Object event, Subscription.Event raw) {
             for (int attempt = 1; ; attempt++) {
+                Throwable escaped;
                 try {
                     return Failure.handleOrHalt(registry, id, ref, () -> {
                         if (behindHalt(raw.position())) {
@@ -343,20 +348,32 @@ public final class Subscription {
                         }
                         definition.handle(event, raw);
                     });
-                } catch (InterruptedException | Failure.Stopped stopping) {
+                } catch (Throwable failure) {
+                    escaped = failure;
+                }
+                if (stopping(raw)) {
                     return null;
-                } catch (RuntimeException unavailable) {
-                    if (behindHalt(raw.position())) {
-                        return null;
-                    }
-                    log.warn("subscription {} could not record event {}: {}", id, raw.id(), Failure.describe(unavailable));
-                    try {
-                        Failure.pause.sleep(Failure.delay(attempt));
-                    } catch (InterruptedException stopping) {
+                }
+                boolean interrupted = Thread.interrupted() || Failure.interrupted(escaped);
+                log.warn("subscription {} retries event {} (transient, {}): {}", id, raw.id(),
+                        interrupted ? "interrupted while not stopping" : "not recorded", Failure.describe(escaped));
+                try {
+                    registry.retrying(id, ref, Failure.describe(escaped));
+                } catch (Throwable unavailable) {
+                    // the status store is out of reach too: the next attempt shows it
+                }
+                try {
+                    Failure.pause.sleep(Failure.delay(attempt));
+                } catch (InterruptedException stray) {
+                    if (stopping(raw)) {
                         return null;
                     }
                 }
             }
+        }
+
+        private boolean stopping(Subscription.Event raw) {
+            return lanes.stopping() || behindHalt(raw.position());
         }
 
         private void saveLoop() {
@@ -469,6 +486,13 @@ public final class Subscription {
             this.id = id;
         }
 
+        private volatile boolean stopping;
+
+        /** The pass is ending: a lane's interrupt from here on is the stop, not a stray one. */
+        boolean stopping() {
+            return stopping;
+        }
+
         void queue(Object key, Runnable task) {
             int index = Math.floorMod(String.valueOf(key).hashCode(), IN_FLIGHT);
             Lane lane;
@@ -483,6 +507,7 @@ public final class Subscription {
 
         /** Drops what is queued and ends every lane once its current task returns. */
         void stop() throws InterruptedException {
+            stopping = true;
             Lane[] all;
             synchronized (lanes) {
                 all = lanes.clone();
@@ -509,18 +534,25 @@ public final class Subscription {
             final LinkedBlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
             final Thread thread;
 
+            // Only the END sentinel ends a lane: an interrupt or a task that throws must not leave its queue unserved.
             Lane(String name) {
                 thread = Thread.ofVirtual().name(name).start(() -> {
-                    try {
-                        while (true) {
-                            Runnable task = queue.take();
-                            if (task == END) {
-                                return;
-                            }
-                            task.run();
+                    while (true) {
+                        Runnable task;
+                        try {
+                            task = queue.take();
+                        } catch (InterruptedException interrupted) {
+                            continue;
                         }
-                    } catch (InterruptedException stopped) {
-                        // the pass is over
+                        if (task == END) {
+                            return;
+                        }
+                        try {
+                            task.run();
+                        } catch (Throwable escaped) {
+                            log.error("CRITICAL: lane {} task failed outside the failure rule: {}", name, Failure.describe(escaped),
+                                    Failure.loggable(escaped));
+                        }
                     }
                 });
             }

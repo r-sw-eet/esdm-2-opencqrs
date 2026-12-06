@@ -19,6 +19,8 @@ a store.
 
 Version: v0.2.0 (the wave 3 family release: merged library example, one numbers contract, all contract checks green)
 
+Implements blueprint 0.3 ([esdm-extensions/blueprint](https://github.com/r-sw-eet/esdm-extensions/blob/main/blueprint/BLUEPRINT.md)).
+
 | Component  | Stack             | Repository                                                     |
 |------------|-------------------|----------------------------------------------------------------|
 | `symfony`  | PHP/Symfony 7     | [esdm-2-symfony](https://github.com/r-sw-eet/esdm-2-symfony)   |

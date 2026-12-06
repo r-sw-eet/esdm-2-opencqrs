@@ -30,8 +30,8 @@ class PostgresPoolTest {
 
     private static final String PG = "w3-opencqrs-t-pg-pool";
     private static final String MONGO = "w3-opencqrs-t-mongo";
-    private static final int PG_PORT = 18864;
-    private static final int MONGO_PORT = 18871;
+    private static final int PG_PORT = Containers.freePort();
+    private static final int MONGO_PORT = Containers.freePort();
 
     private static final String DRIVE = """
             package t.drive;
