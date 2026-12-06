@@ -3,7 +3,7 @@
 LOCKS.md
 CLAUDE.md
 HANDOFF.md
-journal/
+/journal
 # --- end scaffold-project ---
 
 # The OpenCQRS patch, its unsent pull request and the fork policy. Internal until we have
@@ -24,3 +24,7 @@ target/
 examples/*/generated/
 
 .c4work/
+
+# Private working notes, never published
+/research
+/handoff.md
