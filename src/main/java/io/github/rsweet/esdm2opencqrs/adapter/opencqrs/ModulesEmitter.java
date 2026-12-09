@@ -37,7 +37,7 @@ final class ModulesEmitter {
                 .anyMatch(QueryEmitter::isSearchIndex);
 
         Map<String, Object> modules = new LinkedHashMap<>();
-        modules.put("store", module(project, java.util.Arrays.asList(support + "Store.java",
+        modules.put("store", module(project, java.util.Arrays.asList(support + "Store.java", support + "Schema.java", support + "Times.java",
                         postgres ? path(basePackage + ".store") + "PostgresEventStoreClient.java" : null,
                         path(basePackage + ".config") + (postgres ? "EventStoreConfiguration.java" : "StoreConfiguration.java")),
                 functions("load", "append", "observe", "head", boundary ? "query" : null, "probe", "recent", "classify")));
@@ -82,7 +82,7 @@ final class ModulesEmitter {
             processFiles.add(path(basePackage + ".processes") + Naming.typeName(manager.name()) + "ProcessManager.java");
         }
         if (process) {
-            processFiles.add(support + "Ops.java");
+            processFiles.addAll(List.of(support + "ProcessManager.java", support + "ProcessEngine.java", support + "Registry.java", support + "Ops.java"));
         }
         modules.put("process", module(project, processFiles, process
                 ? functions("key", "on_event", "on_timer", "outbox_id", "handle", "commit", "dispatch", "tick", "park",
@@ -97,16 +97,16 @@ final class ModulesEmitter {
                         functions("key_" + Naming.snake(readModel.name()), "project_" + Naming.snake(readModel.name()))));
             }
         }
-        modules.put("rows", module(project, List.of(support + "Rows.java", support + "MongoStore.java",
+        modules.put("rows", module(project, List.of(support + "Rows.java", support + "ReadModels.java", support + "Upgrade.java", support + "MongoStore.java",
                         path(basePackage + ".config") + "ReadStoreConfiguration.java"),
                 functions("upsert", "delete", "find", "page", "distinct", search ? "candidates" : null, "ensure_indexes")));
-        modules.put("query", module(project, List.of(support + "QueryEngine.java", support + "Text.java", support + "MongoStore.java",
-                        support + "Vocabulary.java"),
+        modules.put("query", module(project, List.of(support + "QueryEngine.java", support + "Text.java", support + "ReadModel.java",
+                        support + "Vocabulary.java", support + "Numbers.java"),
                 functions("parse_params", "run", "reindex", "words", "sort_copy", search ? "stem" : null,
                         search ? "osa_distance" : null, search ? "distance_m" : null)));
         modules.put("boundary", module(project, List.of(support + "Boundaries.java", support + "BoundaryGuard.java"),
                 boundary ? functions("plan", "check", "guard", "refuse") : Map.of()));
-        List<String> appFiles = new ArrayList<>(List.of(path(basePackage) + "Application.java", support + "Worker.java",
+        List<String> appFiles = new ArrayList<>(List.of(path(basePackage) + "Application.java", support + "Worker.java", support + "Heartbeat.java", support + "Stop.java", support + "Roles.java", support + "Starting.java",
                 path(basePackage + ".config") + "HealthController.java", path(basePackage + ".dev") + "DevController.java",
                 support + "Ops.java", support + "Telemetry.java", support + "TelemetryFilter.java", support + "SubscriptionIds.java"));
         if (external) {
@@ -177,6 +177,10 @@ final class ModulesEmitter {
                 + "/** The subscriptions this app declares: /health and ops status list these, never a stored row of one it dropped. */\n"
                 + "public final class SubscriptionIds {\n\n"
                 + "    public static final java.util.List<String> ALL = java.util.List.of(" + String.join(", ", quoted) + ");\n\n"
+                + "    /** The process managers among them; each keeps its instances in the collection of the same name without the version. */\n"
+                + "    public static final java.util.List<String> PROCESSES = java.util.List.of("
+                + model.processManagers().stream().map(manager -> Q.string(Naming.processId(manager.name()))).sorted()
+                        .collect(java.util.stream.Collectors.joining(", ")) + ");\n\n"
                 + "    private SubscriptionIds() {}\n"
                 + "}\n";
     }
@@ -218,12 +222,12 @@ final class ModulesEmitter {
         out.put("roles", List.of("api", "worker", "all"));
         out.put("services", List.of("eventstore", "readstore", "api", "worker"));
         out.put("ops", List.of("status", "retry", "skip", "retry-instance", "skip-instance"));
-        out.put("healthStatus", List.of("httpApi", "eventStore", "readStore", "subscriptions", "processes"));
+        out.put("healthStatus", List.of("httpApi", "eventStore", "readStore", "subscriptions", "processes", "worker"));
         return out;
     }
 
     // Map.of iterates in a per-JVM order; the file must be the same on every run.
-    private static Map<String, Object> ordered(Object... pairs) {
+    static Map<String, Object> ordered(Object... pairs) {
         Map<String, Object> out = new LinkedHashMap<>();
         for (int i = 0; i < pairs.length; i += 2) {
             out.put((String) pairs[i], pairs[i + 1]);

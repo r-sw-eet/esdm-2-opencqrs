@@ -89,8 +89,18 @@ public final class Telemetry {
                                 .setInterval(Duration.ofMillis(EXPORT_INTERVAL_MS)).build())
                         .build())
                 .build();
-        java.lang.Runtime.getRuntime().addShutdownHook(new Thread(sdk::close, "telemetry-flush"));
+        exporting = sdk;
         install(sdk);
+    }
+
+    private static volatile OpenTelemetrySdk exporting;
+
+    /** Sends what is still held; a receiver that does not answer holds up no stop. */
+    public static void stop() {
+        OpenTelemetrySdk sdk = exporting;
+        if (sdk != null) {
+            sdk.shutdown().join(2, java.util.concurrent.TimeUnit.SECONDS);
+        }
     }
 
     /** Records through this provider from now on (the exporting SDK, or a test's in-memory one). */
@@ -101,10 +111,11 @@ public final class Telemetry {
     // ---- HTTP --------------------------------------------------------------------------------------
 
     /** Opens the server span of one request; the correlation id stays readable on this thread until {@link #served}. */
-    public static Span serve(String method, String path, String target, String correlationId) {
+    /** The span never holds the query: it is what people searched for. */
+    public static Span serve(String method, String path, String correlationId) {
         CORRELATION.set(correlationId);
         return current.tracer().spanBuilder("HTTP " + method + " " + path).setSpanKind(SpanKind.SERVER)
-                .setAttribute("http.method", method).setAttribute("url.path", path).setAttribute("http.target", target)
+                .setAttribute("http.method", method).setAttribute("url.path", path).setAttribute("http.target", path)
                 .setAttribute("correlation_id", correlationId).startSpan();
     }
 
@@ -124,10 +135,9 @@ public final class Telemetry {
 
     // ---- the routers -------------------------------------------------------------------------------
 
-    /** One routed command: a policy's or process manager's carries its causation when it has no correlation id. */
+    /** One routed command. */
     public static <T> T route(String type, Map<String, ?> meta, Supplier<T> call) {
-        Object correlation = meta.get("correlationid") != null ? meta.get("correlationid") : meta.get(Write.CAUSATION);
-        return route(COMMAND_ROUTER, type, correlation == null ? "" : String.valueOf(correlation), call, answer -> false);
+        return route(COMMAND_ROUTER, type, String.valueOf(meta.get(Write.CORRELATION)), call, answer -> false);
     }
 
     /** One routed command or query; a thrown error, or an answer {@code refused} names, is a routing error. */

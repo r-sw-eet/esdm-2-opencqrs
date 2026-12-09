@@ -31,7 +31,8 @@ public final class QueryEngine {
             Double minimum,
             Double maximum,
             List<Object> enumValues,
-            Integer maxLength) {}
+            Integer maxLength,
+            String format) {}
 
     /** The store-side form of a constraint: row field {@code field} equals the parameter, or one of its items. */
     public record Narrow(String field, String parameter, boolean list) {}
@@ -164,6 +165,35 @@ public final class QueryEngine {
         return out;
     }
 
+    /** The names and values of a raw query string as plain text: the names and the order of the caller, and a wrong escape as it stands. */
+    public static Map<String, List<String>> parameters(String query) {
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        for (String part : query == null ? new String[0] : query.split("&")) {
+            if (!part.isEmpty()) {
+                int equals = part.indexOf('=');
+                out.computeIfAbsent(decoded(equals < 0 ? part : part.substring(0, equals)), name -> new ArrayList<>())
+                        .add(equals < 0 ? "" : decoded(part.substring(equals + 1)));
+            }
+        }
+        return out;
+    }
+
+    private static String decoded(String text) {
+        byte[] bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(bytes.length);
+        for (int i = 0; i < bytes.length; i++) {
+            int high = bytes[i] == '%' && i + 2 < bytes.length ? Character.digit(bytes[i + 1], 16) : -1;
+            int low = high < 0 ? -1 : Character.digit(bytes[i + 2], 16);
+            if (low >= 0) {
+                out.write(high * 16 + low);
+                i += 2;
+            } else {
+                out.write(bytes[i] == '+' ? ' ' : bytes[i]);
+            }
+        }
+        return out.toString(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     private static final class Refused extends RuntimeException {
         private static final long serialVersionUID = 1L;
 
@@ -183,11 +213,6 @@ public final class QueryEngine {
 
     private static final Pattern POINT = Pattern.compile("^\\s*(-?\\d+(?:\\.\\d+)?)\\s*,\\s*(-?\\d+(?:\\.\\d+)?)\\s*$");
     private static final List<String> VERB_PREFIXES = List.of("be", "ge", "ver", "zer", "ent", "er", "miss");
-
-    /** Runs over rows held in memory, through the same narrowing a store applies. */
-    public static Result run(Spec spec, Map<String, List<String>> request, List<Map<String, Object>> rows) {
-        return run(spec, request, memory(spec.search(), rows));
-    }
 
     public static Result run(Spec spec, Map<String, List<String>> request, Store store) {
         Map<String, Object> params;
@@ -227,8 +252,7 @@ public final class QueryEngine {
                 continue;
             }
             if (near != null) {
-                score = score.withDistance(Text.distanceM(
-                        near[0], near[1], number(row.get(spec.search().latField())), number(row.get(spec.search().lngField()))));
+                score = score.withDistance(distance(near, row.get(spec.search().latField()), row.get(spec.search().lngField())));
             }
             scored.put(row, score);
             hits.add(candidate);
@@ -286,7 +310,7 @@ public final class QueryEngine {
                 Scored score = scored.get(item.row());
                 Map<String, Object> entry = new LinkedHashMap<>();
                 entry.put("matchedIn", score.matchedIn());
-                if (near != null) {
+                if (score.distance() != null) {
                     entry.put("distance", score.distance());
                 }
                 entries.add(entry);
@@ -297,11 +321,11 @@ public final class QueryEngine {
     }
 
     /**
-     * A list without words, distance or facets whose every applied constraint the store applies exactly:
-     * the store filters, orders, pages and counts, so only the page leaves it. Null when the app must.
+     * A list without words or distance whose every applied constraint the store applies exactly: the store filters,
+     * orders, pages and counts, so only the page and what facets count leave it. Null when the app must.
      */
     private static Result inStore(Spec spec, Map<String, Object> params, Matcher matcher, double[] near, Store store) {
-        if (!spec.list() || near != null || !spec.facets().isEmpty() || (matcher != null && matcher.active)) {
+        if (!spec.list() || near != null || (matcher != null && matcher.active)) {
             return null;
         }
         List<List<Term>> filter = new ArrayList<>();
@@ -323,19 +347,32 @@ public final class QueryEngine {
             order.addAll(spec.sorts().get(String.valueOf(sort)));
         }
         order.add(new SortKey(spec.key(), false, Kind.BYTES));
-        if (order.stream().anyMatch(key -> key.kind() == Kind.RELEVANCE || key.kind() == Kind.DISTANCE)) {
+        // Without words every row is as relevant as the next.
+        order.removeIf(key -> key.kind() == Kind.RELEVANCE);
+        if (order.stream().anyMatch(key -> key.kind() == Kind.DISTANCE)) {
             return null;
         }
         double page = ((Number) params.get("page")).doubleValue();
         double size = ((Number) params.get("pageSize")).doubleValue();
         double from = Math.max(0, (page - 1) * size);
-        Page answer = store.page(filter, order, from >= Long.MAX_VALUE ? Long.MAX_VALUE : (long) from, (long) size);
+        List<java.util.concurrent.Callable<Object>> reads = new ArrayList<>();
+        reads.add(() -> store.page(filter, order, from >= Long.MAX_VALUE ? Long.MAX_VALUE : (long) from, (long) size));
+        if (!spec.facets().isEmpty()) {
+            reads.add(() -> store.candidates(narrowing(spec, params, null), columns(spec, params), Set.of(), Set.of()));
+        }
+        List<Object> read = atOnce(reads);
+        Page answer = (Page) read.get(0);
         if (answer == null) {
             return null;
         }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("items", new ArrayList<>(answer.rows()));
         body.put("total", answer.total());
+        if (!spec.facets().isEmpty()) {
+            @SuppressWarnings("unchecked")
+            List<Candidate> counted = (List<Candidate>) read.get(1);
+            body.put("facets", facets(spec, counted, params, null, new java.util.IdentityHashMap<>()));
+        }
         return new Result(200, body);
     }
 
@@ -388,7 +425,7 @@ public final class QueryEngine {
 
     // ---- the request -------------------------------------------------------
 
-    private static Map<String, Object> parseParams(Spec spec, Map<String, List<String>> request) {
+    static Map<String, Object> parseParams(Spec spec, Map<String, List<String>> request) {
         Set<String> declared = new LinkedHashSet<>();
         spec.params().forEach(param -> declared.add(param.name()));
         for (String key : new java.util.TreeSet<>(request.keySet())) {
@@ -413,6 +450,7 @@ public final class QueryEngine {
                 for (String value : values) {
                     items.add(scalar(param, param.itemType(), value));
                 }
+                items.forEach(item -> check(param, item));
                 params.put(param.name(), items);
                 continue;
             }
@@ -426,39 +464,45 @@ public final class QueryEngine {
         return params;
     }
 
-    private static final Pattern INTEGER = Pattern.compile("^-?\\d+$");
-    private static final Pattern NUMBER = Pattern.compile("^-?\\d+(\\.\\d+)?([eE][-+]?\\d+)?$");
+    private static final Pattern INTEGER = Pattern.compile("^-?(0|[1-9]\\d*)$");
+    /** The largest integer that every client reads without loss. */
+    private static final java.math.BigInteger LARGEST = java.math.BigInteger.valueOf((1L << 53) - 1);
+    private static final Pattern NUMBER = Pattern.compile("^-?(0|[1-9]\\d*)(\\.\\d+)?([eE][-+]?\\d+)?$");
 
     private static Object scalar(Param param, String type, String value) {
         return switch (type == null ? "string" : type) {
             case "integer" -> {
-                if (!INTEGER.matcher(value).matches()) {
+                java.math.BigInteger whole = INTEGER.matcher(value).matches() ? new java.math.BigInteger(value) : null;
+                // A page beyond the last one is empty, however large its number.
+                if (whole == null || whole.abs().compareTo(LARGEST) > 0 && !(param.name().equals("page") && whole.signum() > 0)) {
                     throw new Refused(param.name(), param.name() + " must be an integer");
                 }
-                yield integer(value);
+                yield whole.min(LARGEST).longValue();
             }
             case "number" -> {
-                if (!NUMBER.matcher(value).matches()) {
+                if (!NUMBER.matcher(value).matches() || Double.isInfinite(Double.parseDouble(value))) {
                     throw new Refused(param.name(), param.name() + " must be a number");
                 }
-                yield Double.parseDouble(value);
+                // -0 reads as 0.
+                yield Double.parseDouble(value) + 0.0;
             }
             case "boolean" -> switch (value) {
                 case "true" -> true;
                 case "false" -> false;
                 default -> throw new Refused(param.name(), param.name() + " must be true or false");
             };
-            default -> Text.nfc(value);
+            default -> {
+                if (param.format() == null) {
+                    yield Text.nfc(value);
+                }
+                String day = Values.isDay(value) ? value : null;
+                String time = param.format().equals("date") ? day : Values.inUtc(value);
+                if (time == null) {
+                    throw new Refused(param.name(), param.name() + " must be a " + param.format());
+                }
+                yield time;
+            }
         };
-    }
-
-    /** Beyond the long range an integer stays a number, as in the family's other runtimes, so its bounds still apply. */
-    private static Number integer(String value) {
-        try {
-            return Long.parseLong(value);
-        } catch (NumberFormatException outOfRange) {
-            return Double.parseDouble(value);
-        }
     }
 
     private static void check(Param param, Object value) {
@@ -473,7 +517,7 @@ public final class QueryEngine {
         if (value instanceof String text && param.maxLength() != null && Text.length(text) > param.maxLength()) {
             throw new Refused(param.name(), param.name() + " must be at most " + param.maxLength() + " characters");
         }
-        if (param.enumValues() != null && param.enumValues().stream().noneMatch(e -> Dyn.equal(e, value))) {
+        if (param.enumValues() != null && param.enumValues().stream().noneMatch(e -> Dyn.truthy(Dyn.eq(e, value)))) {
             List<String> names = param.enumValues().stream().map(QueryEngine::plain).toList();
             throw new Refused(param.name(), param.name() + " must be one of: " + String.join(" | ", names));
         }
@@ -540,7 +584,7 @@ public final class QueryEngine {
         return true;
     }
 
-    private static final Scored MISS = new Scored(0, List.of(), 0);
+    private static final Scored MISS = new Scored(0, List.of(), null);
 
     /** The score of a row, computed once per answer; null when the row is not a hit. */
     private static Scored score(Matcher matcher, Candidate candidate, Map<Map<String, Object>, Scored> scores) {
@@ -565,7 +609,7 @@ public final class QueryEngine {
             for (QueryWord word : matcher.words) {
                 List<Object> stored = new ArrayList<>();
                 for (String candidate : matcher.vocabulary) {
-                    if (matcher.kind(word.word(), candidate) > 0) {
+                    if (matcher.factors.kind(word.word(), candidate) > 0) {
                         stored.add(candidate);
                         matcher.keep.add(candidate);
                     }
@@ -599,19 +643,14 @@ public final class QueryEngine {
         return filter;
     }
 
-    /** The words a store keeps beside a row of a search index, under {@code _words} and {@code _second}. */
-    public static Map<String, Object> words(Search search, Map<String, Object> row) {
-        Map<String, Object> first = new LinkedHashMap<>();
-        Map<String, Object> second = new LinkedHashMap<>();
-        Matcher matcher = new Matcher(search);
-        for (String field : indexedFields(search)) {
-            Stored stored = matcher.stored(row, field);
-            first.put(field, new ArrayList<>(new LinkedHashSet<>(stored.words())));
-            second.put(field, new ArrayList<>(new LinkedHashSet<>(stored.second())));
+    /** The words of one field of a row: the first spelling, and the second where the index keeps it. */
+    public static Map<String, List<String>> words(Search search, String field, Map<String, Object> row) {
+        Stored stored = new Matcher(search).stored(row, field);
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        out.put(WORDS, List.copyOf(new LinkedHashSet<>(stored.words())));
+        if (search.secondSpelling()) {
+            out.put(SECOND, List.copyOf(new LinkedHashSet<>(stored.second())));
         }
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put(WORDS, first);
-        out.put(SECOND, second);
         return out;
     }
 
@@ -633,70 +672,6 @@ public final class QueryEngine {
         search.fields().forEach(field -> fields.add(field.name()));
         fields.addAll(search.prefixCutFields());
         return new ArrayList<>(fields);
-    }
-
-    /** A store over rows in memory, with the semantics of the MongoDB one. */
-    public static Store memory(Search search, List<Map<String, Object>> rows) {
-        List<Map<String, Object>> indexed = new ArrayList<>();
-        for (Map<String, Object> row : rows) {
-            indexed.add(search == null ? Map.of() : words(search, row));
-        }
-        return new Store() {
-            @Override
-            public List<Map<String, Object>> find(List<List<Term>> filter) {
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (int i = 0; i < rows.size(); i++) {
-                    Map<String, Object> row = rows.get(i);
-                    Map<String, Object> words = indexed.get(i);
-                    if (filter.stream().allMatch(any -> any.stream().anyMatch(term -> holds(term, value(row, words, term.field()))))) {
-                        out.add(row);
-                    }
-                }
-                return out;
-            }
-
-            @Override
-            public List<Candidate> candidates(List<List<Term>> filter, Set<String> columns, Set<String> wordFields, Set<String> keep) {
-                List<Candidate> out = new ArrayList<>();
-                for (int i = 0; i < rows.size(); i++) {
-                    Map<String, Object> row = rows.get(i);
-                    Map<String, Object> words = indexed.get(i);
-                    if (filter.stream().allMatch(any -> any.stream().anyMatch(term -> holds(term, value(row, words, term.field()))))) {
-                        out.add(new Candidate(row, search == null ? null : words));
-                    }
-                }
-                return out;
-            }
-
-            @Override
-            public Set<String> distinct(String field) {
-                Set<String> out = new LinkedHashSet<>();
-                for (int i = 0; i < rows.size(); i++) {
-                    if (value(rows.get(i), indexed.get(i), field) instanceof List<?> list) {
-                        list.forEach(item -> out.add(String.valueOf(item)));
-                    }
-                }
-                return out;
-            }
-        };
-    }
-
-    private static Object value(Map<String, Object> row, Map<String, Object> words, String field) {
-        for (String root : List.of(WORDS, SECOND)) {
-            if (field.startsWith(root + ".")) {
-                Object group = words.get(root);
-                return group instanceof Map<?, ?> map ? map.get(field.substring(root.length() + 1)) : null;
-            }
-        }
-        return row.get(field);
-    }
-
-    private static boolean holds(Term term, Object value) {
-        if (value instanceof List<?> list) {
-            return list.stream().anyMatch(item -> term.values().stream().anyMatch(v -> Dyn.equal(item, v)))
-                    || term.values().stream().anyMatch(v -> Dyn.equal(value, v));
-        }
-        return term.values().stream().anyMatch(v -> Dyn.equal(value, v));
     }
 
     /** Facets count the candidates; each row is scored at most once across the whole answer. */
@@ -738,6 +713,13 @@ public final class QueryEngine {
 
     // ---- order -------------------------------------------------------------
 
+    private static final Comparator<Long> NEAREST = Comparator.nullsLast(Comparator.naturalOrder());
+
+    /** Whole meters from the point of the request, or null for a row that lacks its own. */
+    private static Long distance(double[] near, Object lat, Object lng) {
+        return lat instanceof Number && lng instanceof Number ? Text.distanceM(near[0], near[1], number(lat), number(lng)) : null;
+    }
+
     private static Comparator<Candidate> comparator(List<SortKey> order, Map<Map<String, Object>, Scored> scored,
             Map<String, Map<Map<String, Object>, String[]>> textKeys) {
         return (leftHit, rightHit) -> {
@@ -746,7 +728,7 @@ public final class QueryEngine {
             for (SortKey key : order) {
                 int comparison = switch (key.kind()) {
                     case RELEVANCE -> Double.compare(scored.get(right).score(), scored.get(left).score());
-                    case DISTANCE -> Long.compare(scored.get(left).distance(), scored.get(right).distance());
+                    case DISTANCE -> NEAREST.compare(scored.get(left).distance(), scored.get(right).distance());
                     case NUMBER -> Double.compare(number(left.get(key.field())), number(right.get(key.field())));
                     case TEXT -> compareText(textKeys.get(key.field()).get(left), textKeys.get(key.field()).get(right));
                     case BYTES -> Text.compareBytes(string(left.get(key.field())), string(right.get(key.field())));
@@ -778,10 +760,10 @@ public final class QueryEngine {
 
     // ---- word search -------------------------------------------------------
 
-    private record Scored(double score, List<String> matchedIn, long distance) {
-        static final Scored NONE = new Scored(0, List.of(), 0);
+    private record Scored(double score, List<String> matchedIn, Long distance) {
+        static final Scored NONE = new Scored(0, List.of(), null);
 
-        Scored withDistance(long meters) {
+        Scored withDistance(Long meters) {
             return new Scored(score, matchedIn, meters);
         }
     }
@@ -792,24 +774,70 @@ public final class QueryEngine {
     /** Word factors kept per search across answers; a search's memo is cleared whole when it holds this many. */
     public static final int FACTOR_LIMIT = 200_000;
     // By identity: a search is one constant of the app, its value is never looked at.
-    private static final Map<Search, Map<String, Map<String, Double>>> FACTORS =
-            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
-    private static final Map<Search, java.util.concurrent.atomic.AtomicInteger> FACTOR_COUNTS =
-            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
+    private static final Map<Search, Factors> FACTORS = java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
 
-    private static Map<String, Map<String, Double>> factors(Search search) {
-        java.util.concurrent.atomic.AtomicInteger held = FACTOR_COUNTS.computeIfAbsent(search,
-                s -> new java.util.concurrent.atomic.AtomicInteger());
-        Map<String, Map<String, Double>> memo = FACTORS.computeIfAbsent(search, s -> new java.util.concurrent.ConcurrentHashMap<>());
-        if (held.get() >= FACTOR_LIMIT) {
-            memo.clear();
-            held.set(0);
-        }
-        return memo;
+    static Factors factors(Search search) {
+        return FACTORS.computeIfAbsent(search, Factors::new);
     }
 
-    private static void counted(Search search) {
-        FACTOR_COUNTS.get(search).incrementAndGet();
+    /** Per query word and stored word how well they match, kept across the answers of one search. */
+    static final class Factors {
+        private final Search search;
+        private final Map<String, Map<String, Double>> pairs = new java.util.concurrent.ConcurrentHashMap<>();
+        private final java.util.concurrent.atomic.AtomicInteger held = new java.util.concurrent.atomic.AtomicInteger();
+
+        private Factors(Search search) {
+            this.search = search;
+        }
+
+        int size() {
+            return held.get();
+        }
+
+        Map<String, Double> of(String word) {
+            return pairs.getOrDefault(word, Map.of());
+        }
+
+        double factor(Map<String, Double> known, String word, String stored) {
+            Double hit = known.get(stored);
+            return hit == null ? measure(word, stored) : hit;
+        }
+
+        private double measure(String word, String stored) {
+            Map<String, Double> known = of(word);
+            Double hit = known.get(stored);
+            if (hit != null) {
+                return hit;
+            }
+            if (held.get() >= FACTOR_LIMIT) {
+                pairs.clear();
+                held.set(0);
+            }
+            double measured = kind(word, stored);
+            if (pairs.computeIfAbsent(word, none -> new java.util.concurrent.ConcurrentHashMap<>()).put(stored, measured) == null) {
+                held.incrementAndGet();
+            }
+            return measured;
+        }
+
+        /** Exact 1, prefix 1/2, typo 1/4, no match 0. */
+        private double kind(String word, String stored) {
+            if (word.equals(stored) || search.synonyms().getOrDefault(word, Set.of()).contains(stored)) {
+                return 1;
+            }
+            int length = Text.length(word);
+            if (search.prefixMin() > 0 && length >= search.prefixMin() && stored.startsWith(word)) {
+                return 0.5;
+            }
+            int typos = search.twoTypos() > 0 && length >= search.twoTypos()
+                    ? 2
+                    : search.oneTypo() > 0 && length >= search.oneTypo() ? 1 : 0;
+            // The distance is at least the length difference, so the cheap check goes first.
+            if (typos > 0 && Math.abs(length - Text.length(stored)) <= typos && Text.osaDistance(word, stored) <= typos) {
+                return 0.25;
+            }
+            return 0;
+        }
     }
 
     /** Runs independent reads of one request at once and returns their answers in order. */
@@ -865,18 +893,17 @@ public final class QueryEngine {
         private final Set<String> vocabulary = new LinkedHashSet<>();
         /** The stored words some query word earns points on; a row's other words cannot change its score. */
         private final Set<String> keep = new LinkedHashSet<>();
-        /** Per query word and stored word the match kind, kept across answers of this search. */
-        private final Map<String, Map<String, Double>> kinds;
+        private final Factors factors;
 
         Matcher(Search search) {
             this.search = search;
             this.active = false;
-            this.kinds = factors(search);
+            this.factors = factors(search);
         }
 
         Matcher(Search search, Store store, String q) {
             this.search = search;
-            this.kinds = factors(search);
+            this.factors = factors(search);
             this.active = q != null && !q.isBlank();
             if (!active) {
                 return;
@@ -963,31 +990,21 @@ public final class QueryEngine {
                     matchedIn.add(field.name());
                 }
             }
-            return new Scored(total, matchedIn, 0);
+            return new Scored(total, matchedIn, null);
         }
 
         private double points(QueryWord word, Stored stored, double weight) {
             double best = 0;
-            Map<String, Double> known = kinds.computeIfAbsent(word.word(), w -> new java.util.concurrent.ConcurrentHashMap<>());
+            Map<String, Double> known = factors.of(word.word());
             for (String candidate : stored.words()) {
-                best = Math.max(best, factor(known, word.word(), candidate) * weight);
+                best = Math.max(best, factors.factor(known, word.word(), candidate) * weight);
             }
             for (String candidate : stored.second()) {
                 if (candidate != null) {
-                    best = Math.max(best, factor(known, word.word(), candidate) * weight / 2);
+                    best = Math.max(best, factors.factor(known, word.word(), candidate) * weight / 2);
                 }
             }
             return best * word.factor();
-        }
-
-        private double factor(Map<String, Double> known, String word, String stored) {
-            Double hit = known.get(stored);
-            if (hit == null) {
-                hit = kind(word, stored);
-                known.put(stored, hit);
-                counted(search);
-            }
-            return hit;
         }
 
         private static List<String> storedList(Map<String, Object> words, String root, String field) {
@@ -996,25 +1013,6 @@ public final class QueryEngine {
                 list.forEach(item -> out.add(item == null ? null : String.valueOf(item)));
             }
             return out;
-        }
-
-        /** Exact 1, prefix 1/2, typo 1/4, no match 0. */
-        private double kind(String word, String stored) {
-            if (word.equals(stored) || search.synonyms().getOrDefault(word, Set.of()).contains(stored)) {
-                return 1;
-            }
-            int length = Text.length(word);
-            if (search.prefixMin() > 0 && length >= search.prefixMin() && stored.startsWith(word)) {
-                return 0.5;
-            }
-            int typos = search.twoTypos() > 0 && length >= search.twoTypos()
-                    ? 2
-                    : search.oneTypo() > 0 && length >= search.oneTypo() ? 1 : 0;
-            // The distance is at least the length difference, so the cheap check goes first.
-            if (typos > 0 && Math.abs(length - Text.length(stored)) <= typos && Text.osaDistance(word, stored) <= typos) {
-                return 0.25;
-            }
-            return 0;
         }
 
         private Stored stored(Map<String, Object> row, String field) {

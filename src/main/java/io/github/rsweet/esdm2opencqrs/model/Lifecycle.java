@@ -27,7 +27,7 @@ public enum Lifecycle {
                 case "create" -> CREATE;
                 case "mutate" -> MUTATE;
                 case "delete" -> DELETE;
-                default -> throw new IllegalArgumentException("\"" + annotation + "\" is not a valid lifecycle");
+                default -> throw new IllegalArgumentException(name + ": \"" + annotation + "\" is not a valid lifecycle (create, mutate or delete)");
             };
         }
 

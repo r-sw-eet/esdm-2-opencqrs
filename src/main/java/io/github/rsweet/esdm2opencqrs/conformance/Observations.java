@@ -1,5 +1,6 @@
 package io.github.rsweet.esdm2opencqrs.conformance;
 
+import io.github.rsweet.esdm2opencqrs.model.Raw;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -127,6 +128,7 @@ public final class Observations {
             }
             case String string -> out.append(quote(string));
             case Boolean bool -> out.append(bool);
+            case Double number when number == Math.rint(number) && Math.abs(number) < 1e15 -> out.append(number.longValue());
             case Number number -> out.append(number);
             default -> out.append(quote(String.valueOf(value)));
         }
@@ -180,18 +182,60 @@ public final class Observations {
         return last.replace('_', '-').toLowerCase();
     }
 
-    /** Flattens a record body to {@code body...} field paths for field-by-field comparison. */
-    public static Map<String, Object> flatten(String prefix, Object value) {
-        Map<String, Object> out = new LinkedHashMap<>();
+    /** The normalized body of an answer; the rows of a query with an order of its own keep it. */
+    public static Object normalize(String endpoint, boolean sorted, Object body, Map<String, String> captures) {
+        return "GET _dev/events".equals(endpoint)
+                ? normalizeEventRows(body, captures)
+                : sortItems(sortIfList(camelizeKeys(mask(body, captures))), !sorted);
+    }
+
+    /** Keeps what a step captures from its answer. */
+    public static void capture(Map<String, Object> step, Object answer, Map<String, String> captures) {
+        String name = Raw.string(step.get("capture"), "");
+        if (step.containsKey("post")) {
+            // A step without `capture` still mints an id of its own, which is masked under the name of the step.
+            if (answer instanceof Map<?, ?> map && map.get("id") instanceof String id) {
+                if (step.containsKey("capture")) {
+                    captures.put(name, id);
+                } else if (!captures.containsValue(id)) {
+                    captures.put(Raw.string(step.get("name"), ""), id);
+                }
+            }
+            return;
+        }
+        if (step.containsKey("capture") && rows(answer) instanceof List<?> rows) {
+            String field = Raw.string(step.get("capture_field"), "id");
+            rows.stream().sorted(Comparator.comparing(Observations::canonical)).map(row -> Raw.record(row).get(field))
+                    .filter(value -> value instanceof String && !captures.containsValue(value))
+                    .findFirst().ifPresent(value -> captures.put(name, (String) value));
+        }
+    }
+
+    /** The rows of a list answer: a bare array, or the {@code items} of the 0008 envelope. */
+    static Object rows(Object answer) {
+        return answer instanceof Map<?, ?> envelope && envelope.get("items") instanceof List<?> items ? items : answer;
+    }
+
+    /** Whether a polled answer has its {@code min_rows}, and one row with every value of {@code row_has}. */
+    static boolean hasRows(Map<String, Object> step, Object answer) {
+        List<?> rows = rows(answer) instanceof List<?> list ? list : List.of();
+        Map<String, Object> wanted = Raw.record(step.get("row_has"));
+        return rows.size() >= Long.parseLong(Raw.string(step.get("min_rows"), "1"))
+                && (wanted.isEmpty() || rows.stream().map(Raw::record).anyMatch(row -> wanted.entrySet().stream()
+                        .allMatch(value -> canonical(row.get(value.getKey())).equals(canonical(value.getValue())))));
+    }
+
+    /** The leaves of a body as JSON text under their paths; an empty list or object is a leaf. */
+    static Map<String, String> flatten(String prefix, Object value) {
+        Map<String, String> out = new LinkedHashMap<>();
         switch (value) {
-            case Map<?, ?> map ->
-                map.forEach((key, entry) -> out.putAll(flatten(prefix + "." + key, entry)));
-            case List<?> list -> {
+            case Map<?, ?> map when !map.isEmpty() -> map.forEach((key, entry) -> out.putAll(flatten(prefix + "." + key, entry)));
+            case List<?> list when !list.isEmpty() -> {
                 for (int i = 0; i < list.size(); i++) {
                     out.putAll(flatten(prefix + "[" + i + "]", list.get(i)));
                 }
             }
-            case null, default -> out.put(prefix, value);
+            case null, default -> out.put(prefix, canonical(value));
         }
         return out;
     }

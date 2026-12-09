@@ -105,8 +105,7 @@
               "enum": null
             }
           ],
-          "readModel": "deleted-tasks",
-          "search": null
+          "readModel": "deleted-tasks"
         },
         {
           "name": "list-tasks",
@@ -130,8 +129,7 @@
               "enum": null
             }
           ],
-          "readModel": "tasks",
-          "search": null
+          "readModel": "tasks"
         },
         {
           "name": "get-task",
@@ -147,8 +145,7 @@
               "enum": null
             }
           ],
-          "readModel": "tasks",
-          "search": null
+          "readModel": "tasks"
         }
       ],
       "readModels": [
@@ -158,7 +155,7 @@
             {
               "name": "id",
               "type": "string",
-              "identity": false
+              "identity": true
             },
             {
               "name": "title",
@@ -180,7 +177,7 @@
             {
               "name": "id",
               "type": "string",
-              "identity": false
+              "identity": true
             },
             {
               "name": "title",
@@ -193,5 +190,6 @@
         }
       ]
     }
-  ]
+  ],
+  "policies": []
 }

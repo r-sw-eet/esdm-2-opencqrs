@@ -1,0 +1,183 @@
+package {{pkg}}.support;
+
+import com.opencqrs.esdb.client.Precondition;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * The dynamic consistency boundaries of the model (proposal 0007): the planner finds the instances a write touches,
+ * one read of the store judges them all, and one guard makes the store refuse the append when an event of them came after it.
+ */
+public final class Boundaries {
+
+    /** One equality of a criteria: a field of the event is a key, or a literal when {@code key} is null. */
+    record Comparison(String field, String key, Object literal) {}
+
+    /** A consulted event; its criteria are alternatives of equalities that hold together. */
+    record Consult(String type, String name, List<List<Comparison>> conjuncts) {}
+
+    /** A rule over the events of an instance, each as {@code { type, data }}, and its keys. */
+    interface Rule {
+        boolean holds(List<Object> events, Map<String, Object> keys);
+    }
+
+    record Invariant(String name, Rule rule) {}
+
+    /** {@code fixed} holds the keys with a static value, the same in every instance. */
+    record Definition(String name, List<String> keys, Map<String, Object> fixed, List<Consult> consults, List<Invariant> invariants) {}
+
+    private static final List<Definition> BOUNDARIES = List.of(
+{{definitions}});
+
+    /** One stored or new event, by its type in the store. */
+    public record Item(String type, Map<String, Object> data) {}
+
+    /** One instance of a boundary. */
+    public record Instance(String boundary, Map<String, Object> keys) {}
+
+    private static volatile Store store;
+
+    private Boundaries() {}
+
+    /** The event store the checks read; unset in an in-memory test, where no boundary is checked. */
+    public static void register(Store eventStore) {
+        store = eventStore;
+    }
+
+    public static Item item(String type, Object... fields) {
+        return new Item(type, data(fields));
+    }
+
+    /** The instance a command is bound to (section 8), judged whatever its events are. */
+    public static Instance bound(String boundary, Object... keys) {
+        return new Instance(boundary, data(keys));
+    }
+
+    private static Map<String, Object> data(Object... pairs) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        for (int i = 0; i + 1 < pairs.length; i += 2) {
+            data.put(String.valueOf(pairs[i]), pairs[i + 1]);
+        }
+        return data;
+    }
+
+    static Item stored(Subscription.Event event) {
+        return new Item(event.type(), event.payload());
+    }
+
+    private static Definition definition(String name) {
+        return BOUNDARIES.stream().filter(boundary -> boundary.name().equals(name)).findFirst().orElseThrow();
+    }
+
+    /** Section 3: the bound instance and every one an appended event belongs to, once per boundary and keys. */
+    public static List<Instance> plan(List<Item> appended, Instance bound) {
+        Set<Instance> instances = new LinkedHashSet<>();
+        if (bound != null) {
+            instances.add(bound);
+        }
+        for (Definition boundary : BOUNDARIES) {
+            for (Item event : appended) {
+                for (Consult consult : boundary.consults()) {
+                    if (consult.type().equals(event.type())) {
+                        consult.conjuncts().forEach(conjunct -> touch(boundary, conjunct, event.data(), instances));
+                    }
+                }
+            }
+        }
+        return List.copyOf(instances);
+    }
+
+    private static void touch(Definition boundary, List<Comparison> conjunct, Map<String, Object> data, Set<Instance> instances) {
+        Map<String, Object> found = new LinkedHashMap<>(boundary.fixed());
+        for (Comparison one : conjunct) {
+            Object wanted = one.key() == null ? one.literal() : boundary.fixed().get(one.key());
+            if (wanted != null && !Values.same(data.get(one.field()), wanted)) {
+                return;
+            }
+            if (one.key() != null) {
+                found.put(one.key(), data.get(one.field()));
+            }
+        }
+        Map<String, Object> keys = new LinkedHashMap<>();
+        for (String key : boundary.keys()) {
+            if (found.get(key) == null) {
+                return;
+            }
+            keys.put(key, found.get(key));
+        }
+        instances.add(new Instance(boundary.name(), keys));
+    }
+
+    private static List<Store.Clause> clauses(Instance instance) {
+        List<Store.Clause> clauses = new ArrayList<>();
+        for (Consult consult : definition(instance.boundary()).consults()) {
+            for (List<Comparison> conjunct : consult.conjuncts()) {
+                Map<String, Object> fields = new LinkedHashMap<>();
+                conjunct.forEach(one -> fields.put(one.field(), one.key() == null ? one.literal() : instance.keys().get(one.key())));
+                clauses.add(new Store.Clause(consult.type(), fields));
+            }
+        }
+        return clauses;
+    }
+
+    /**
+     * Judges every touched instance on what the store holds now plus the new events, and returns the guard the append
+     * carries: no event of the instances may arrive between this read and the append.
+     */
+    public static List<Precondition> check(String command, List<Item> appended, Instance bound, Map<String, List<String>> allowed) {
+        Store eventStore = store;
+        List<Instance> instances = eventStore == null ? List.of() : plan(appended, bound);
+        if (instances.isEmpty()) {
+            return List.of();
+        }
+        Write.touches(instances.getLast().boundary());
+        List<Store.Clause> clauses = instances.stream().flatMap(instance -> clauses(instance).stream()).distinct().toList();
+        Long position = eventStore.head();
+        List<Item> stored = eventStore.query(clauses).stream().map(Boundaries::stored).toList();
+        for (Instance instance : instances) {
+            String broken = judge(instance, stored, appended, allowed.getOrDefault(instance.boundary(), List.of()));
+            if (broken != null) {
+                throw refuse(command, instance.boundary(), broken);
+            }
+        }
+        return List.of(BoundaryGuard.guard(position, clauses));
+    }
+
+    /** Section 6: a broken invariant, or a write that lost every race on the boundary; neither carries the value of a key. */
+    public static RuntimeException refuse(String command, String boundary, String invariant) {
+        return invariant == null ? Errors.concurrentWrite(command, boundary, null) : Errors.invariantViolation(command, invariant, boundary);
+    }
+
+    /** The first invariant the instance breaks with the new events, or null; an allowed one only counts when it held before. */
+    static String judge(Instance instance, List<Item> stored, List<Item> appended, List<String> allowed) {
+        Definition boundary = definition(instance.boundary());
+        List<Store.Clause> clauses = clauses(instance);
+        List<Object> before = seen(boundary, clauses, stored);
+        List<Object> after = new ArrayList<>(before);
+        after.addAll(seen(boundary, clauses, appended));
+        for (Invariant invariant : boundary.invariants()) {
+            if (!invariant.rule().holds(after, instance.keys())
+                    && !(allowed.contains(invariant.name()) && !invariant.rule().holds(before, instance.keys()))) {
+                return invariant.name();
+            }
+        }
+        return null;
+    }
+
+    // The events of the instance in the shape a rule sees.
+    private static List<Object> seen(Definition boundary, List<Store.Clause> clauses, List<Item> events) {
+        List<Object> seen = new ArrayList<>();
+        for (Item event : events) {
+            if (clauses.stream().anyMatch(clause -> clause.type().equals(event.type()) && clause.fields().entrySet().stream()
+                    .allMatch(field -> Values.same(event.data().get(field.getKey()), field.getValue())))) {
+                String name = boundary.consults().stream().filter(consult -> consult.type().equals(event.type())).findFirst().orElseThrow().name();
+                seen.add(data("type", name, "data", event.data()));
+            }
+        }
+        return seen;
+    }
+}

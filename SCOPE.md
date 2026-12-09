@@ -9,7 +9,7 @@ the built system won and this document says so inline. See `HANDOFF.md` for curr
 ## 1. Where it sits
 
 The family is four generators around one spec: `../esdm-extensions` (proposals 0001 state machines,
-0002 FEEL, 0003 BPMN mapping, 0004 domain-console contract) plus the C4 cross-generator conformance
+0002 FEEL, 2001 BPMN mapping, 1003 domain-console contract) plus the C4 cross-generator conformance
 data. Each generator is standalone, written in its own stack's language, and emits an app that
 behaves identically to the others.
 
@@ -119,7 +119,7 @@ The other two wire knobs are equally controllable:
 | command HTTP                     | `@RestController` `POST /{context}/{command}` -> `CommandRouter.send(...)`                                             |
 | policy (reaction)                | a `Subscription.Definition` component that builds a command and sends it through `CommandRouter`                       |
 | GWT feature / scenario           | `@CommandHandlingTest` class using `CommandHandlingTestFixture`                                                        |
-| 0004 dev contract                | `@RestController` serving `/_dev/catalog`, `/_dev/bpmn`, `/_dev/events` + permissive CORS                              |
+| 1003 dev contract                | `@RestController` serving `/_dev/catalog`, `/_dev/bpmn`, `/_dev/events` + permissive CORS, with `DEV_CONSOLE=true` only |
 
 ### Rejections -> HTTP status
 
@@ -166,10 +166,11 @@ generated/opencqrs/
                                 spring-boot-starter-web, framework-test (test scope)
   Dockerfile                    maven:3.9-eclipse-temurin-21 builder -> eclipse-temurin:21-jre
   compose.yaml                  eventstore + readstore + api + worker (one image, APP_ROLE)
+  compose.override.yaml         local work only: known secret, ports of the stores, domain console
   .dockerignore  .env.example  README.md
   src/main/resources/
     application.properties      esdb.server.uri / api-token, spring.data.mongodb.uri, opencqrs.*
-    catalog.json                the 0004 catalog, emitted from the model
+    catalog.json                the 1003 catalog, emitted from the model
   src/main/java/app/todo/
     Application.java
     config/
@@ -348,7 +349,7 @@ rejected.
 **Phase 5 - emitted tests.** GWT features -> `@CommandHandlingTest` classes. Gate: the emitted test
 suite runs green inside the generated app (`scripts/emitted-tests.sh`, as in the Symfony repo).
 
-**Phase 6 - 0004 + C4 conformance.** Dev controller, catalog emission, CORS, then
+**Phase 6 - 1003 + C4 conformance.** Dev controller, catalog emission, CORS, then
 `scripts/conformance.sh` implementing the runner contract from
 `../esdm-extensions/conformance/README.md` on host ports 1814x. Gate: `todo` and the other scenarios
 match the golden observations with no unregistered divergences. **This phase needs a cross-repo
@@ -360,7 +361,7 @@ other repos list `nimbus`/`python`, not the full target id). `todo`, `orders` an
 pass; `commerce`/`factory` have no golden files. The runner lives in `conformance/` rather than a shell
 script - `scripts/conformance.sh` just forwards to it, so the harness is Java like the rest.*
 
-**Phase 7 - optional.** `bpmn:map` port (proposal 0003), so BPMN authoring works here too. Purely
+**Phase 7 - optional.** `bpmn:map` port (proposal 2001), so BPMN authoring works here too. Purely
 additive; the generator is complete without it. **Not started.**
 
 *What it used to block: `../esdm-studio`, the operator console, whose pipeline is draw → map →
@@ -384,7 +385,7 @@ every sibling exposes - without a line of BPMN code here.*
   was right about the published API and wrong about the reason: OpenCQRS is not architecturally
   bound to EventSourcingDB, it just does not expose the seam.
 - Kotlin output. Java records only, even though OpenCQRS supports both.
-- JPA read models. The tutorial uses JPA/H2; the family standard is Mongo `rm_*`, and the 0004
+- JPA read models. The tutorial uses JPA/H2; the family standard is Mongo `rm_*`, and the 1003
   console depends on it.
 - A manual-code seam in the emitted app. Same rule as the siblings: change the model, regenerate.
 - Publishing the generator to Maven Central.

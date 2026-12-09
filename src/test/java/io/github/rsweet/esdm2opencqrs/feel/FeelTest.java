@@ -20,7 +20,7 @@ class FeelTest {
     @Test
     void bindsNullWithoutBlamingTheModel() {
         // `null` used to lex as a name, so this reported: unknown field "null".
-        assertThat(Feel.validate(Feel.parse("cancelledAt = null"), java.util.List.of("cancelledAt")))
+        assertThat(FeelScope.errors("cancelledAt = null", java.util.Map.of("cancelledAt", "any")))
                 .isEmpty();
     }
 
@@ -50,9 +50,9 @@ class FeelTest {
 
     @Test
     void aQuantifierBindsItsVariableForThePredicateOnly() {
-        assertThat(Feel.validate(Feel.parse("every t in tags satisfies t != \"\""), java.util.List.of("tags")))
+        assertThat(FeelScope.errors("every t in tags satisfies t != \"\"", java.util.Map.of("tags", "any")))
                 .isEmpty();
-        assertThat(Feel.validate(Feel.parse("some t in tags satisfies u = 1"), java.util.List.of("tags")))
+        assertThat(FeelScope.errors("some t in tags satisfies u = 1", java.util.Map.of("tags", "any")))
                 .containsExactly("unknown field \"u\"");
     }
 
@@ -76,9 +76,9 @@ class FeelTest {
 
     @Test
     void callsCarryArgumentsAndTheirArityIsChecked() {
-        assertThat(Feel.validate(Feel.parse("contains(product, \"c\")"), java.util.List.of("product")))
+        assertThat(FeelScope.errors("contains(product, \"c\")", java.util.Map.of("product", "string")))
                 .isEmpty();
-        assertThat(Feel.validate(Feel.parse("starts with(product)"), java.util.List.of("product")))
+        assertThat(FeelScope.errors("starts with(product)", java.util.Map.of("product", "string")))
                 .containsExactly("starts with takes 2 arguments, got 1");
     }
 
@@ -87,24 +87,20 @@ class FeelTest {
         String expression = "if quantity > 1 then amount * quantity >= 5000 else amount >= 99999";
 
         assertThat(Feel.parse(expression)).isInstanceOf(FeelNode.Conditional.class);
-        assertThat(Feel.validate(
-                        Feel.parse(expression),
-                        java.util.List.of("amount", "quantity"),
-                        java.util.Map.of("amount", "number", "quantity", "integer")))
+        assertThat(FeelScope.errors(expression, java.util.Map.of("amount", "number", "quantity", "integer")))
                 .isEmpty();
         assertThatThrownBy(() -> Feel.parse("if a then b")).isInstanceOf(FeelException.class);
     }
 
     @Test
     void theArithmeticGateRejectsWhatTheAmendmentSaysItShould() {
-        java.util.List<String> allowed = java.util.List.of("amount", "quantity", "status");
         java.util.Map<String, String> types =
                 java.util.Map.of("amount", "number", "quantity", "integer", "status", "string");
 
-        assertThat(Feel.validate(Feel.parse("amount * quantity >= 5000"), allowed, types)).isEmpty();
-        assertThat(Feel.validate(Feel.parse("status * 2 > 1"), allowed, types))
+        assertThat(FeelScope.errors("amount * quantity >= 5000", types)).isEmpty();
+        assertThat(FeelScope.errors("status * 2 > 1", types))
                 .containsExactly("arithmetic on the string field \"status\"");
-        assertThat(Feel.validate(Feel.parse("amount / 0 > 1"), allowed, types))
+        assertThat(FeelScope.errors("amount / 0 > 1", types))
                 .containsExactly("division by a literal zero");
     }
 
@@ -158,8 +154,7 @@ class FeelTest {
 
     @Test
     void bindsIdentifiersAgainstAllowedFields() {
-        FeelNode ast = Feel.parse("paidAmount >= total");
-        assertThat(Feel.validate(ast, List.of("paidAmount", "total"))).isEmpty();
-        assertThat(Feel.validate(ast, List.of("paidAmount"))).containsExactly("unknown field \"total\"");
+        assertThat(FeelScope.errors("paidAmount >= total", java.util.Map.of("paidAmount", "number", "total", "number"))).isEmpty();
+        assertThat(FeelScope.errors("paidAmount >= total", java.util.Map.of("paidAmount", "number"))).containsExactly("unknown field \"total\"");
     }
 }

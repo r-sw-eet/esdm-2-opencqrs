@@ -65,8 +65,18 @@ class ObservationsTest {
     @Test
     void flattensBodiesToFieldPaths() {
         Map<String, Object> body = Map.of("details", Map.of("errorCode", "ILLEGAL_TRANSITION"));
-        assertThat(Observations.flatten("body", body)).containsEntry("body.details.errorCode", "ILLEGAL_TRANSITION");
+        assertThat(Observations.flatten("body", body)).containsEntry("body.details.errorCode", "\"ILLEGAL_TRANSITION\"");
         assertThat(Observations.flatten("body", List.of(Map.of("id", "a"))))
-                .containsEntry("body[0].id", "a");
+                .containsEntry("body[0].id", "\"a\"");
+    }
+
+    @Test
+    void aPolledReadWaitsForTheRowItNames() {
+        Map<String, Object> step = Map.of("row_has", Map.of("minimum", 2));
+        assertThat(Observations.hasRows(step, List.of(Map.of("minimum", 4)))).isFalse();
+        assertThat(Observations.hasRows(step, List.of(Map.of("minimum", "2")))).isFalse();
+        assertThat(Observations.hasRows(step, Map.of("items", List.of(Map.of("minimum", 4), Map.of("minimum", 2))))).isTrue();
+        assertThat(Observations.hasRows(Map.of("min_rows", 2), List.of(Map.of("minimum", 2)))).isFalse();
+        assertThat(Observations.hasRows(Map.of(), List.of())).isFalse();
     }
 }

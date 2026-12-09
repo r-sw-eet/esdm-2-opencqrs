@@ -1,0 +1,232 @@
+package {{pkg}}.support;
+
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import org.bson.Document;
+
+/** One step of a process manager instance (0006) as a function of its document and the trigger; the engine stores it. */
+public final class ProcessManager {
+
+    /** The position of an instance that applied no event yet: below every store position. */
+    public static final long NO_POSITION = -1;
+
+    private ProcessManager() {}
+
+    /** A compiled expression over the state and the event; a timer has no event. */
+    public interface Rule<T> {
+        T of(Map<String, Object> state, Map<String, Object> event);
+    }
+
+    /** A timer: so long after its trigger, or at the time a state property holds. */
+    public record Timer(long after, ChronoUnit unit, String at) {}
+
+    /** A command a reaction sends; {@code identity} names the field a create mints when it is not mapped. */
+    public record Emit(String command, String type, String identity) {}
+
+    /** What an event or a timer does, by its wire type or its name; {@code emit} gives one payload per command. */
+    public record Reaction(String event, String timer, Rule<Boolean> condition, Rule<Map<String, Object>> set,
+            List<String> cancelTimers, List<String> setTimers, List<Emit> emits, Rule<List<Map<String, Object>>> emit) {}
+
+    public record Definition(String name, String correlationField, Map<String, Object> stateDefaults, List<String> feed,
+            List<String> startsWhen, List<Rule<Boolean>> endsWhen, Map<String, Timer> timers, List<Reaction> reactions) {
+
+        /** The collection of the instances. */
+        public String collection() {
+            return "pm_" + name.replace('-', '_');
+        }
+
+        /** The id the subscription, /health and ops know it by. */
+        public String id() {
+            return collection() + "_1";
+        }
+
+        public String inbox() {
+            return collection() + "_inbox";
+        }
+    }
+
+    public record FeedEvent(String id, long position, String type, String time, Map<String, ?> data) {}
+
+    /** The instance after a step, the commands the step added, and what it could not do. */
+    public record Step(Document instance, List<Document> commands, List<String> warnings) {}
+
+    /** The instance an event of the feed belongs to; null for one without a correlation value, which belongs to none. */
+    public static String key(Definition definition, Map<String, ?> data) {
+        String value = Objects.toString(data.get(definition.correlationField()), "");
+        return value.isEmpty() ? null : value;
+    }
+
+    /** The id of one outbox command: the process, the instance, its trigger and the index. */
+    public static String outboxId(String manager, String instance, String trigger, int index) {
+        return manager + ":" + instance + ":" + trigger + ":" + index;
+    }
+
+    /** The id of one arming: the same trigger arms the same timer under the same id. */
+    public static String armingId(String manager, String instance, String timer, String trigger) {
+        return {{pkg}}.support.Reaction.mintedId(manager + ":" + instance + ":" + timer + ":" + trigger);
+    }
+
+    /** A day is its midnight in UTC; null for what is neither a day nor a date-time. */
+    private static String instant(Object at) {
+        return !(at instanceof String text) ? null : Values.isDay(text) ? text + "T00:00:00.000Z" : Values.inUtc(text);
+    }
+
+    /** Calendar arithmetic in UTC: a month that lacks the day ends on its last one. */
+    public static String addTime(String from, long value, ChronoUnit unit) {
+        return Times.text(Instant.parse(from).atZone(ZoneOffset.UTC).plus(value, unit).toInstant());
+    }
+
+    /** A new instance before its first step. */
+    public static Document fresh(Definition definition, String key) {
+        Document state = new Document(definition.stateDefaults());
+        if (state.containsKey(definition.correlationField())) {
+            state.put(definition.correlationField(), key);
+        }
+        return new Document("_id", key).append("state", state).append("position", NO_POSITION).append("retired", false)
+                .append("retiredAt", null).append("timers", new Document()).append("nextDue", null)
+                .append("outbox", List.of()).append("halted", null);
+    }
+
+    /** A stored instance, read as a fresh one where an older release left a field out. */
+    public static Document stored(Definition definition, Document raw) {
+        if (raw == null) {
+            return null;
+        }
+        Document instance = fresh(definition, raw.getString("_id"));
+        Document state = instance.get("state", Document.class);
+        raw.forEach((field, value) -> {
+            if (value != null && !field.equals("state")) {
+                instance.put(field, value);
+            }
+        });
+        if (raw.get("state") != null) {
+            state.putAll(raw.get("state", Document.class));
+        }
+        // A failure on its first event made this record: it has applied nothing, so like a retired one it waits for a start.
+        if (raw.get("position") instanceof Number at && at.longValue() == NO_POSITION) {
+            instance.put("retired", true);
+        }
+        if (Boolean.FALSE.equals(raw.get("halted"))) {
+            instance.put("halted", null);
+        }
+        if (!raw.containsKey("nextDue")) {
+            instance.put("nextDue", nextDue(instance.get("timers", Document.class)));
+        }
+        return instance;
+    }
+
+    /** The earliest due time, or null; due times have one length, so they compare as text. */
+    public static String nextDue(Document timers) {
+        return timers.values().stream().map(timer -> ((Document) timer).getString("due")).sorted().findFirst().orElse(null);
+    }
+
+    public static long position(Document instance) {
+        return ((Number) instance.get("position")).longValue();
+    }
+
+    /** 0006 sections 3 and 4: an event of the feed, or null when the instance ignores it. */
+    public static Step onEvent(Definition definition, Document stored, FeedEvent event) {
+        if (!definition.feed().contains(event.type()) || (stored != null && stored.get("halted") != null)) {
+            return null;
+        }
+        String instance = key(definition, event.data());
+        if (instance == null) {
+            return null;
+        }
+        Document current = stored;
+        if (stored != null && !stored.getBoolean("retired")) {
+            if (event.position() <= position(stored)) {
+                return null;
+            }
+        } else {
+            if (!definition.startsWhen().contains(event.type()) || (stored != null && stored.get("retiredAt") != null
+                    && event.position() <= ((Number) stored.get("retiredAt")).longValue())) {
+                return null;
+            }
+            current = fresh(definition, instance);
+        }
+        Reaction reaction = definition.reactions().stream().filter(r -> event.type().equals(r.event())).findFirst().orElse(null);
+        Step step = apply(definition, current, reaction, event.data(), event.time(), String.valueOf(event.position()),
+                event.position());
+        step.instance().put("position", event.position());
+        return step;
+    }
+
+    /** 0006 section 7: a firing, or null when it is stale (cancelled, armed again, retired). */
+    public static Step onTimer(Definition definition, Document stored, String name, String armingId) {
+        if (stored == null || stored.getBoolean("retired") || stored.get("halted") != null
+                || !(stored.get("timers", Document.class).get(name) instanceof Document armed) || !armingId.equals(armed.get("armingId"))) {
+            return null;
+        }
+        Document fired = new Document(stored);
+        Document timers = new Document(stored.get("timers", Document.class));
+        timers.remove(name);
+        fired.put("timers", timers);
+        Reaction reaction = definition.reactions().stream().filter(r -> name.equals(r.timer())).findFirst().orElse(null);
+        return apply(definition, fired, reaction, Map.of(), armed.getString("due"), armingId, position(stored));
+    }
+
+    /** 0006 section 2, steps 1 to 6, for one reaction or none. */
+    private static Step apply(Definition definition, Document instance, Reaction reaction, Map<String, ?> data, String time,
+            String trigger, long retirePosition) {
+        Document after = new Document(instance);
+        Document state = instance.get("state", Document.class);
+        Document timers = new Document(instance.get("timers", Document.class));
+        List<Document> commands = new ArrayList<>();
+        List<String> warnings = new ArrayList<>();
+        Map<String, Object> event = new LinkedHashMap<>(data);
+        if (reaction != null) {
+            if (reaction.condition() != null && !Boolean.TRUE.equals(reaction.condition().of(state, event))) {
+                after.append("timers", timers).append("nextDue", nextDue(timers));
+                return new Step(after, commands, warnings);
+            }
+            Document next = new Document(state);
+            if (reaction.set() != null) {
+                reaction.set().of(state, event).forEach((field, value) -> next.put(field, Numbers.plain(value)));
+            }
+            reaction.cancelTimers().forEach(timers::remove);
+            for (String name : reaction.setTimers()) {
+                Timer timer = definition.timers().get(name);
+                String due = timer.at() == null ? addTime(time, timer.after(), timer.unit()) : instant(next.get(timer.at()));
+                if (due == null) {
+                    timers.remove(name);
+                    warnings.add("timer " + name + " not armed: " + timer.at() + " is no date-time");
+                    continue;
+                }
+                timers.put(name, new Document("armingId",
+                        armingId(definition.name(), instance.getString("_id"), name, trigger)).append("due", due));
+            }
+            List<Map<String, Object>> payloads = reaction.emit() == null ? List.of() : reaction.emit().of(next, event);
+            for (int index = 0; index < payloads.size(); index++) {
+                if (payloads.get(index) == null) {
+                    continue;
+                }
+                Emit emit = reaction.emits().get(index);
+                String id = outboxId(definition.name(), instance.getString("_id"), trigger, index);
+                Document payload = new Document();
+                payloads.get(index).forEach((field, value) -> payload.put(field, Numbers.plain(value)));
+                if (emit.identity() != null && payload.get(emit.identity()) == null) {
+                    payload.put(emit.identity(), {{pkg}}.support.Reaction.mintedId(id));
+                }
+                commands.add(new Document("id", id).append("command", emit.command()).append("type", emit.type())
+                        .append("data", EventSchemas.mapped(emit.type(), payload)));
+            }
+            state = next;
+        }
+        Document reached = state;
+        boolean retired = definition.endsWhen().stream().anyMatch(end -> Boolean.TRUE.equals(end.of(reached, Map.of())));
+        Document kept = retired ? new Document() : timers;
+        List<Object> outbox = new ArrayList<>(instance.getList("outbox", Object.class));
+        outbox.addAll(commands);
+        after.append("state", state).append("timers", kept).append("nextDue", nextDue(kept)).append("retired", retired)
+                .append("retiredAt", retired ? (Object) retirePosition : instance.get("retiredAt")).append("outbox", outbox);
+        return new Step(after, commands, warnings);
+    }
+
+}

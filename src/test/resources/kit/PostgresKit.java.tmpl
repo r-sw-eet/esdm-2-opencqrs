@@ -1,0 +1,22 @@
+    // The driver manager knows the drivers of the class loader it was first used from only.
+    static void driver() {
+        try {
+            java.sql.DriverManager.registerDriver(new org.postgresql.Driver());
+        } catch (java.sql.SQLException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public static com.opencqrs.esdb.client.EventStoreClient client() {
+        return bean(com.opencqrs.esdb.client.EventStoreClient.class);
+    }
+
+    public static java.sql.Connection sql() throws java.sql.SQLException {
+        return closing(java.sql.DriverManager.getConnection(env.get("POSTGRES_URL"), "app", "app"));
+    }
+
+    /** A store of its own at an address, as the app builds it; the secret is {@code user:password}. */
+    public static Store storeAt(String url, String secret) {
+        Store.Login login = new Store.Login(url, secret.split(":")[0], secret.split(":")[1]);
+        return closing(new Store(Store.Connections.of(login, Store.COMMAND_POOL, Store.FEED_POOL), JSON));
+    }

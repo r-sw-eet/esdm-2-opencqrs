@@ -1,6 +1,7 @@
 package io.github.rsweet.esdm2opencqrs.model;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * One property of a JSON-Schema {@code object} (aggregate state, command/event data, read-model
@@ -19,19 +20,23 @@ public record Field(
         boolean identity,
         List<Field> nested,
         Field element,
-        String format) {
+        Map<String, Object> schema) {
 
     public Field(String name, String jsonType, boolean required, Object defaultValue, boolean hasDefault, boolean identity) {
-        this(name, jsonType, required, defaultValue, hasDefault, identity, List.of(), null, null);
+        this(name, jsonType, required, defaultValue, hasDefault, identity, List.of(), null, Map.of());
     }
 
     public Field withIdentity(boolean isIdentity) {
-        return new Field(name, jsonType, required, defaultValue, hasDefault, isIdentity, nested, element, format);
+        return new Field(name, jsonType, required, defaultValue, hasDefault, isIdentity, nested, element, schema);
+    }
+
+    public String format() {
+        return Raw.stringOrNull(schema.get("format"));
     }
 
     /** A {@code date} or {@code date-time} string, which sorts by its own characters (proposal 0008). */
     public boolean isTemporal() {
-        return "date".equals(format) || "date-time".equals(format);
+        return "date".equals(format()) || "date-time".equals(format());
     }
 
     /** The field reached by {@code a.b}, or null when this field has no such property. */

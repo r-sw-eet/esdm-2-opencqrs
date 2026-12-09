@@ -5,7 +5,7 @@ import java.util.List;
 import java.util.Map;
 
 /** A parsed JSON-Schema {@code object} ({@code type}, {@code properties}, {@code required}). */
-public record Schema(List<Field> fields) {
+public record Schema(List<Field> fields, Map<String, Object> raw) {
 
     public static Schema fromRaw(Map<String, Object> raw) {
         Map<String, Object> properties = Raw.record(raw.get("properties"));
@@ -14,7 +14,7 @@ public record Schema(List<Field> fields) {
 
         properties.forEach((name, definition) -> fields.add(field(name, Raw.record(definition), required.contains(name))));
 
-        return new Schema(List.copyOf(fields));
+        return new Schema(List.copyOf(fields), raw);
     }
 
     /** Keeps an object's own properties and an array's element, which FEEL needs to bind against. */
@@ -44,16 +44,16 @@ public record Schema(List<Field> fields) {
                 false,
                 nested,
                 element,
-                Raw.stringOrNull(definition.get("format")));
+                definition);
     }
 
     public static Schema empty() {
-        return new Schema(List.of());
+        return new Schema(List.of(), Map.of());
     }
 
     public Schema withIdentity(String identityField) {
         return new Schema(
-                fields.stream().map(f -> f.withIdentity(f.name().equals(identityField))).toList());
+                fields.stream().map(f -> f.withIdentity(f.name().equals(identityField))).toList(), raw);
     }
 
     public Field field(String name) {

@@ -3,11 +3,15 @@ package app.todo.config;
 import static app.todo.support.ApiError.details;
 
 import app.todo.support.ApiError;
+import app.todo.support.Body;
+import app.todo.support.Errors;
 import app.todo.support.EventSchemas;
 import app.todo.support.Failure;
+import app.todo.support.Store;
 import app.todo.support.Write;
 import app.todo.support.GuardViolationException;
 import app.todo.support.IllegalTransitionException;
+import app.todo.support.InvariantViolationException;
 import com.opencqrs.framework.client.ConcurrencyException;
 import com.opencqrs.framework.command.CommandSubjectAlreadyExistsException;
 import java.util.Map;
@@ -30,14 +34,12 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @Override
     protected ResponseEntity<Object> handleExceptionInternal(Exception exception, Object body, HttpHeaders headers,
             HttpStatusCode statusCode, WebRequest request) {
+        if (statusCode.value() == 404 || statusCode.value() == 405) {
+            return ResponseEntity.status(404).body(ApiError.NOT_FOUND);
+        }
         HttpStatus status = HttpStatus.resolve(statusCode.value());
         String kind = statusCode.value() == 400 ? "INVALID_INPUT"
                 : status != null ? status.name() : "HTTP_" + statusCode.value();
-        // A body that is not JSON never reaches the router; every other input check is the routed command's.
-        if (exception instanceof org.springframework.http.converter.HttpMessageNotReadableException) {
-            return ResponseEntity.status(HttpStatus.BAD_REQUEST).headers(headers)
-                    .body(new ApiError("INVALID_INPUT", "The request body is not valid JSON", details("errorCode", "INVALID_BODY")));
-        }
         return ResponseEntity.status(statusCode).headers(headers)
                 .body(new ApiError(kind, String.valueOf(exception.getMessage()), details("errorCode", kind)));
     }
@@ -54,6 +56,17 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         return conflict(
                 exception.getMessage(),
                 details("errorCode", "GUARD_VIOLATION", "command", exception.command()));
+    }
+
+    @ExceptionHandler(InvariantViolationException.class)
+    public ResponseEntity<ApiError> onInvariantViolation(InvariantViolationException exception) {
+        // It names the boundary of the rule, never the value of a key.
+        return conflict(
+                exception.getMessage(),
+                exception.boundary() == null
+                        ? details("errorCode", "INVARIANT_VIOLATION", "command", exception.command(), "invariant", exception.invariant())
+                        : details("errorCode", "INVARIANT_VIOLATION", "command", exception.command(), "boundary", exception.boundary(),
+                                "invariant", exception.invariant()));
     }
 
     // A create racing another one re-decides and lands here too, so every loser gets this body.
@@ -82,9 +95,25 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), details("errorCode", "INVALID_ID"));
     }
 
+    @ExceptionHandler(Write.UnsafeKeyException.class)
+    public ResponseEntity<ApiError> onUnsafeKey(Write.UnsafeKeyException exception) {
+        return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), details("errorCode", "UNSAFE_KEY"));
+    }
+
     @ExceptionHandler(EventSchemas.InvalidInput.class)
     public ResponseEntity<ApiError> onInvalidInput(EventSchemas.InvalidInput exception) {
-        return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), details("errorCode", "INVALID_INPUT"));
+        return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), exception.issues().isEmpty()
+                ? details("errorCode", "INVALID_INPUT") : details("errorCode", "INVALID_INPUT", "issues", exception.issues()));
+    }
+
+    @ExceptionHandler(Body.Unreadable.class)
+    public ResponseEntity<ApiError> onUnreadable(Body.Unreadable exception) {
+        return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), details("errorCode", "INVALID_BODY"));
+    }
+
+    @ExceptionHandler({Body.TooLarge.class, Errors.EventTooLarge.class})
+    public ResponseEntity<ApiError> onTooLarge(RuntimeException exception) {
+        return toHttp(HttpStatus.CONTENT_TOO_LARGE, "BODY_TOO_LARGE", exception.getMessage(), details("errorCode", "BODY_TOO_LARGE"));
     }
 
     @ExceptionHandler(EventSchemas.Mismatch.class)
@@ -92,22 +121,24 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), details("errorCode", "SCHEMA_MISMATCH"));
     }
 
-    // The store answers 409 also when it refuses the data itself; only a lost race is a conflict.
     @ExceptionHandler(ConcurrencyException.class)
     public ResponseEntity<ApiError> onConcurrency(ConcurrencyException exception) {
+        // The framework makes it of any 409, also of one a proxy answered; only a lost race is a conflict.
         if (!Write.lostRace(exception)) {
-            return internal(exception);
+            return onUnexpected(exception);
         }
         return conflict("concurrent modification", details("errorCode", "CONCURRENCY_CONFLICT"));
     }
 
     // Anything else: a store out of reach is 503 STORE_UNAVAILABLE, the rest one fixed 500 body.
-    // Bare annotation: the fallback is no refusal, so the reaction rule does not read it as one.
     @ExceptionHandler
     public ResponseEntity<ApiError> onUnexpected(Exception exception) {
-        if (!Failure.misconfigured(exception) && Failure.classify(exception) == Failure.Kind.TRANSIENT) {
-            return toHttp(HttpStatus.SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", Failure.describe(exception),
-                    details("errorCode", "STORE_UNAVAILABLE"));
+        if (Store.tooLarge(exception)) {
+            return onTooLarge(Errors.eventTooLarge(exception));
+        }
+        if (Failure.classify(exception) == Failure.Kind.TRANSIENT) {
+            log.warn("request failed, a store is away: {}", Failure.describe(exception));
+            return ResponseEntity.status(503).body(ApiError.UNAVAILABLE);
         }
         return internal(exception);
     }

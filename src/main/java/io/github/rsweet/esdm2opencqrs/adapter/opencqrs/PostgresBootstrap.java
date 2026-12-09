@@ -80,10 +80,6 @@ final class PostgresBootstrap {
                             <artifactId>opentelemetry-exporter-sender-jdk</artifactId>
                         </dependency>
                         <dependency>
-                            <groupId>org.springframework.boot</groupId>
-                            <artifactId>spring-boot-starter-jdbc</artifactId>
-                        </dependency>
-                        <dependency>
                             <groupId>org.postgresql</groupId>
                             <artifactId>postgresql</artifactId>
                         </dependency>
@@ -166,16 +162,15 @@ final class PostgresBootstrap {
     static String compose() {
         return """
                 # Generated stack: eventstore (PostgreSQL), readstore (MongoDB read models),
-                # api (HTTP: commands, queries, health, dev) and worker (subscriptions), one image in two roles.
+                # api (HTTP: commands, queries, health) and worker (subscriptions), one image in two roles.
+                {{deploy}}
                 services:
                   eventstore:
                     image: postgres:17
                     environment:
                       POSTGRES_DB: app
                       POSTGRES_USER: app
-                      POSTGRES_PASSWORD: app
-                    ports:
-                      - "5433:5432"
+                      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-}"
                     volumes:
                       - postgres-data:/var/lib/postgresql/data
                     restart: unless-stopped
@@ -188,23 +183,41 @@ final class PostgresBootstrap {
                       retries: 3
                       start_period: 120s
                       start_interval: 1s
+                    # compose starts nothing without this variable; ${NAME:?} would stop the local stack too
+                    secrets: [eventstore]
 
                 """
+                .replace("{{deploy}}", Bootstrap.deployNote("POSTGRES_PASSWORD"))
                 + Bootstrap.readStoreService()
                 + Bootstrap.appServices("eventstore", java.util.List.of(
                         "POSTGRES_URL: \"jdbc:postgresql://eventstore:5432/app\"",
                         "POSTGRES_USER: app",
-                        "POSTGRES_PASSWORD: app"))
+                        "POSTGRES_PASSWORD: \"${POSTGRES_PASSWORD:-}\""))
                 + """
                 volumes:
                   postgres-data:
                   mongo-data:
-                """;
+
+                """
+                + Bootstrap.secrets("POSTGRES_PASSWORD");
+    }
+
+    static String composeOverride() {
+        return Bootstrap.composeOverride("""
+                    environment:
+                      POSTGRES_PASSWORD: app
+                    ports:
+                      - "127.0.0.1:5433:5432"
+                """, "POSTGRES_PASSWORD: app");
     }
 
     static String envExample() {
         return """
+                # api (HTTP), worker (subscriptions) or all (both, for local debugging)
+                APP_ROLE=all
                 HTTP_PORT=8080
+                # The domain console of proposal 1003 (/_dev/* and CORS); leave it out in production.
+                DEV_CONSOLE=true
 
                 MONGO_DB=app
                 MONGO_URL=mongodb://readstore:27017
@@ -220,105 +233,23 @@ final class PostgresBootstrap {
                 spring.application.name={{app}}
 
                 server.port=${HTTP_PORT:8080}
+                # A stop answers the requests it has before the stores are closed (support/Stop).
+                server.shutdown=graceful
+                # A body above the limit is read to its end, so that its sender sees the answer.
+                server.tomcat.max-swallow-size=64MB
 
                 # A reaction's command carries what caused it into its own events (support/Write reads it back).
                 opencqrs.metadata.propagation.keys=causation
 
-                spring.datasource.url=${POSTGRES_URL:jdbc:postgresql://localhost:5432/app}
-                spring.datasource.username=${POSTGRES_USER:app}
-                spring.datasource.password=${POSTGRES_PASSWORD:app}
-                # The event table is created by support/Store.prepare at boot, under a lock both roles share.
-                spring.sql.init.mode=never
+                eventstore.url=${POSTGRES_URL:jdbc:postgresql://localhost:5432/app}
+                eventstore.username=${POSTGRES_USER:app}
+                eventstore.password=${POSTGRES_PASSWORD:}
 
                 # Spring Boot 4 moved these off spring.data.mongodb.* (deprecated at error level).
                 spring.mongodb.uri=${MONGO_URL:mongodb://localhost:27017}
                 spring.mongodb.database=${MONGO_DB:app}
                 """
                 .replace("{{app}}", appName);
-    }
-
-    static String schema() {
-        return """
-                -- Append-only event log. `id` orders the global stream; `playhead` is the per-subject
-                -- sequence, and the unique constraint on (subject, playhead) is what makes a concurrent
-                -- append to the same subject fail instead of interleaving.
-                CREATE TABLE IF NOT EXISTS eventstore (
-                    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                    source       TEXT        NOT NULL,
-                    subject      TEXT        NOT NULL,
-                    type         TEXT        NOT NULL,
-                    spec_version TEXT        NOT NULL DEFAULT '1.0',
-                    data         JSONB       NOT NULL,
-                    playhead     BIGINT      NOT NULL,
-                    recorded_on  TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    CONSTRAINT eventstore_subject_playhead UNIQUE (subject, playhead)
-                );
-
-                CREATE INDEX IF NOT EXISTS eventstore_subject_idx ON eventstore (subject, id);
-                CREATE INDEX IF NOT EXISTS eventstore_subject_prefix_idx ON eventstore (subject text_pattern_ops);
-
-                -- One append: its preconditions, then its events, each on the next playhead of its subject.
-                -- A precondition that does not hold raises P0409, which the client answers as a conflict.
-                CREATE OR REPLACE FUNCTION eventstore_append(preconditions JSONB, events JSONB) RETURNS JSONB AS $$
-                DECLARE
-                    pre JSONB;
-                    ev JSONB;
-                    written JSONB := '[]'::jsonb;
-                    next_playhead BIGINT;
-                    row_id BIGINT;
-                    row_at TIMESTAMPTZ;
-                BEGIN
-                    FOR pre IN SELECT * FROM jsonb_array_elements(preconditions) LOOP
-                        IF pre->>'kind' = 'pristine'
-                                AND EXISTS (SELECT 1 FROM eventstore WHERE subject = pre->>'subject') THEN
-                            RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'subject is not pristine: ' || (pre->>'subject');
-                        ELSIF pre->>'kind' = 'populated'
-                                AND NOT EXISTS (SELECT 1 FROM eventstore WHERE subject = pre->>'subject') THEN
-                            RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'subject is not populated: ' || (pre->>'subject');
-                        ELSIF pre->>'kind' = 'on-event'
-                                AND (SELECT max(id) FROM eventstore WHERE subject = pre->>'subject')::text
-                                    IS DISTINCT FROM pre->>'eventId' THEN
-                            RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'subject moved on: ' || (pre->>'subject');
-                        ELSIF pre->>'kind' = 'guard' AND EXISTS (
-                                SELECT 1 FROM eventstore e, jsonb_array_elements(pre->'clauses') c
-                                WHERE e.id > COALESCE((pre->>'after')::bigint, 0) AND e.type = c->>'type'
-                                    AND NOT EXISTS (SELECT 1 FROM jsonb_each(c->'fields') f
-                                        WHERE (e.data->'payload'->f.key) IS DISTINCT FROM f.value)) THEN
-                            RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'an event of the boundary arrived since it was read';
-                        END IF;
-                    END LOOP;
-                    FOR ev IN SELECT * FROM jsonb_array_elements(events) LOOP
-                        SELECT COALESCE(max(playhead), 0) + 1 INTO next_playhead FROM eventstore WHERE subject = ev->>'subject';
-                        INSERT INTO eventstore (source, subject, type, spec_version, data, playhead)
-                            VALUES (ev->>'source', ev->>'subject', ev->>'type', '1.0', ev->'data', next_playhead)
-                            RETURNING id, recorded_on INTO row_id, row_at;
-                        written := written || jsonb_build_array(jsonb_build_object('id', row_id,
-                            'recordedOn', to_char(row_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')));
-                    END LOOP;
-                    RETURN written;
-                END $$ LANGUAGE plpgsql;
-
-                -- Group commit: the appends that queued while the last commit ran share one transaction and one
-                -- call. Each runs in its own subtransaction, so a refused one leaves the others in. Ids are taken
-                -- under the store-wide lock, so they commit in order and a feed never passes a late one.
-                CREATE OR REPLACE FUNCTION eventstore_append_batch(items JSONB, lock_key BIGINT) RETURNS JSONB AS $$
-                DECLARE
-                    item JSONB;
-                    results JSONB := '[]'::jsonb;
-                BEGIN
-                    PERFORM pg_advisory_xact_lock(lock_key);
-                    FOR item IN SELECT * FROM jsonb_array_elements(items) LOOP
-                        BEGIN
-                            results := results || jsonb_build_array(jsonb_build_object('events',
-                                eventstore_append(item->'preconditions', item->'events')));
-                        EXCEPTION WHEN OTHERS THEN
-                            results := results || jsonb_build_array(jsonb_build_object('state', SQLSTATE, 'message', SQLERRM));
-                        END;
-                    END LOOP;
-                    PERFORM pg_notify('eventstore', '');
-                    RETURN results;
-                END $$ LANGUAGE plpgsql;
-                """;
     }
 
     static String eventStoreConfiguration(String basePackage) {
@@ -328,8 +259,6 @@ final class PostgresBootstrap {
                 import {{pkg}}.store.PostgresEventStoreClient;
                 import {{pkg}}.support.Store;
                 import com.opencqrs.esdb.client.EventStoreClient;
-                import java.time.Duration;
-                import javax.sql.DataSource;
                 import org.springframework.beans.factory.annotation.Value;
                 import org.springframework.context.annotation.Bean;
                 import org.springframework.context.annotation.Configuration;
@@ -342,24 +271,28 @@ final class PostgresBootstrap {
                 @Configuration
                 public class EventStoreConfiguration {
 
-                    /** The command pool, built by the runtime with its connect and read deadlines. */
                     @Bean
-                    public DataSource dataSource(@Value("${spring.datasource.url}") String url,
-                            @Value("${spring.datasource.username}") String user, @Value("${spring.datasource.password}") String password) {
-                        return Store.commandPool(url, user, password);
+                    public Store.Login eventStoreLogin(@Value("${eventstore.url}") String url,
+                            @Value("${eventstore.username}") String user, @Value("${eventstore.password}") String password) {
+                        return new Store.Login(url, user, password);
                     }
 
                     @Bean
-                    public EventStoreClient eventStoreClient(DataSource dataSource, ObjectMapper objectMapper) {
-                        return new PostgresEventStoreClient(dataSource, objectMapper, Duration.ofMillis(250));
+                    public Store.Connections eventStoreConnections(Store.Login login,
+                            @Value("${eventstore.connections:" + Store.COMMAND_POOL + "}") int size,
+                            @Value("${eventstore.feed-connections:" + Store.FEED_POOL + "}") int feeds) {
+                        return Store.Connections.of(login, size, feeds);
+                    }
+
+                    @Bean
+                    public EventStoreClient eventStoreClient(Store.Connections connections, ObjectMapper objectMapper) {
+                        return new PostgresEventStoreClient(connections.appends(), connections.commands(), objectMapper);
                     }
 
                     /** The event store port the subscriptions, the boundaries and the health route read through. */
                     @Bean
-                    public Store store(DataSource dataSource, ObjectMapper objectMapper,
-                            @Value("${spring.datasource.url}") String url, @Value("${spring.datasource.username}") String user,
-                            @Value("${spring.datasource.password}") String password) {
-                        return new Store(dataSource, Store.feedPool(url, user, password), objectMapper);
+                    public Store store(Store.Connections connections, ObjectMapper objectMapper) {
+                        return new Store(connections, objectMapper);
                     }
                 }
                 """
@@ -381,11 +314,9 @@ final class PostgresBootstrap {
                 import java.sql.ResultSet;
                 import java.sql.SQLException;
                 import java.sql.Timestamp;
-                import java.time.Duration;
                 import java.util.ArrayDeque;
                 import java.util.ArrayList;
                 import java.util.LinkedHashMap;
-                import java.util.LinkedHashSet;
                 import java.util.List;
                 import java.util.Map;
                 import java.util.Set;
@@ -393,8 +324,8 @@ final class PostgresBootstrap {
                 import java.util.concurrent.ExecutionException;
                 import java.util.concurrent.TimeUnit;
                 import java.util.concurrent.TimeoutException;
+                import java.util.concurrent.locks.ReentrantLock;
                 import java.util.function.Consumer;
-                import javax.sql.DataSource;
                 import tools.jackson.databind.ObjectMapper;
                 import {{pkg}}.support.Failure;
                 import {{pkg}}.support.Store;
@@ -415,26 +346,23 @@ final class PostgresBootstrap {
                             "id, source, subject, type, spec_version, data, playhead, recorded_on";
                     private static final String CONTENT_TYPE = "application/json";
                     private static final String UNIQUE_VIOLATION = "23505";
-                    // The state eventstore_append raises for a precondition that does not hold.
+                    // The state eventstore_append_v1 raises for a precondition that does not hold.
                     private static final String PRECONDITION_FAILED = "P0409";
-                    private static final long APPEND_LOCK = 4711;
 
-                    private final DataSource dataSource;
+                    private final Store.Source appends;
+                    private final Store.Source reads;
                     private final ObjectMapper objectMapper;
-                    private final Duration pollInterval;
-                    private final Object appended = new Object();
-                    private long appends;
 
-                    public PostgresEventStoreClient(DataSource dataSource, ObjectMapper objectMapper, Duration pollInterval) {
-                        this.dataSource = dataSource;
+                    public PostgresEventStoreClient(Store.Source appends, Store.Source reads, ObjectMapper objectMapper) {
+                        this.appends = appends;
+                        this.reads = reads;
                         this.objectMapper = objectMapper;
-                        this.pollInterval = pollInterval;
                     }
 
                     /**
                      * Group commit (blueprint AppendQueue): an append waits in this queue, a drain takes up to
                      * {@link Store#APPEND_BATCH} of them into one transaction and one call of
-                     * {@code eventstore_append_batch}, each in its own subtransaction, and the next drain starts when
+                     * {@code eventstore_append_batch_v1}, each in its own subtransaction, and the next drain starts when
                      * that one committed. The whole append is bounded by {@link Store#WRITE_DEADLINE_MS}.
                      */
                     @Override
@@ -449,22 +377,26 @@ final class PostgresBootstrap {
                     }
 
                     private List<Event> enqueue(Map<String, Object> item, List<EventCandidate> eventCandidates) {
-                        Pending pending = new Pending(item, eventCandidates, new CompletableFuture<>());
+                        Pending pending = new Pending(item, eventCandidates, new CompletableFuture<>(),
+                                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Store.WRITE_DEADLINE_MS));
                         boolean start;
-                        synchronized (queue) {
+                        queueLock.lock();
+                        try {
                             queue.add(pending);
                             start = !draining;
                             draining = true;
+                        } finally {
+                            queueLock.unlock();
                         }
                         if (start) {
                             DRAINS.execute(this::drain);
                         }
                         try {
-                            return pending.result().get(Store.WRITE_DEADLINE_MS, TimeUnit.MILLISECONDS);
+                            return pending.result().get(Store.WRITE_DEADLINE_MS + Store.ANSWER_GRACE_MS, TimeUnit.MILLISECONDS);
                         } catch (TimeoutException late) {
-                            pending.result().cancel(false);
-                            throw new ClientException.TransportException(
-                                    "the event store did not take the append within " + Store.WRITE_DEADLINE_MS / 1_000 + " s", late);
+                            RuntimeException failure = late();
+                            pending.result().completeExceptionally(failure);
+                            throw failure;
                         } catch (InterruptedException e) {
                             pending.result().cancel(false);
                             Thread.currentThread().interrupt();
@@ -477,70 +409,118 @@ final class PostgresBootstrap {
                         }
                     }
 
-                    private record Pending(Map<String, Object> item, List<EventCandidate> candidates, CompletableFuture<List<Event>> result) {}
+                    private static RuntimeException late() {
+                        return new ClientException.TransportException(
+                                "the event store did not take the append within " + Store.WRITE_DEADLINE_MS / 1_000 + " s",
+                                new java.sql.SQLTransientConnectionException("no answer in time"));
+                    }
 
-                    private static final java.util.concurrent.ExecutorService DRAINS =
-                            java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+                    private record Pending(Map<String, Object> item, List<EventCandidate> candidates, CompletableFuture<List<Event>> result,
+                            long end) {
 
+                        long left() {
+                            return TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime());
+                        }
+                    }
+
+                    // Platform threads: who holds the append lock must never wait for a carrier that the waiting appends occupy.
+                    private static final java.util.concurrent.ExecutorService DRAINS = java.util.concurrent.Executors.newCachedThreadPool(
+                            Thread.ofPlatform().daemon().name("append-drain-", 0).factory());
+
+                    private final ReentrantLock queueLock = new ReentrantLock();
                     private final ArrayDeque<Pending> queue = new ArrayDeque<>();
                     private boolean draining;
 
                     // One batch in flight: the drain runs until the queue is empty, then the next append starts a new one.
                     private void drain() {
                         while (true) {
-                            List<Pending> batch = new ArrayList<>();
-                            synchronized (queue) {
-                                while (batch.size() < Store.APPEND_BATCH && !queue.isEmpty()) {
-                                    Pending next = queue.poll();
-                                    if (!next.result().isDone()) {
-                                        batch.add(next);
-                                    }
-                                }
-                                if (batch.isEmpty() && queue.isEmpty()) {
+                            queueLock.lock();
+                            try {
+                                if (queue.isEmpty()) {
                                     draining = false;
                                     return;
                                 }
+                            } finally {
+                                queueLock.unlock();
                             }
-                            if (!batch.isEmpty()) {
-                                commit(batch);
+                            List<Pending> batch = new ArrayList<>();
+                            try {
+                                appends.within(Store.WRITE_DEADLINE_MS, connection -> {
+                                    // Taken only now: an append whose time ends while there is no connection is never sent.
+                                    take(batch);
+                                    commit(connection, batch);
+                                    return null;
+                                });
+                            } catch (Throwable failure) {
+                                if (batch.isEmpty()) {
+                                    take(batch);
+                                }
+                                // A drain that died here would leave every later append waiting for it.
+                                fail(batch, failure instanceof SQLException sql ? failed("failed to append events", sql)
+                                        : new IllegalStateException("the append failed unexpectedly", failure));
                             }
                         }
                     }
 
+                    // Too little is left to send an append that gets no answer in this time.
+                    private static final long LEAST_MS = 200;
+
+                    private void take(List<Pending> batch) {
+                        queueLock.lock();
+                        try {
+                            while (batch.size() < Store.APPEND_BATCH && !queue.isEmpty()) {
+                                Pending next = queue.poll();
+                                if (next.left() < LEAST_MS) {
+                                    next.result().completeExceptionally(late());
+                                } else if (!next.result().isDone()) {
+                                    batch.add(next);
+                                }
+                            }
+                        } finally {
+                            queueLock.unlock();
+                        }
+                    }
+
                     @SuppressWarnings("unchecked")
-                    private void commit(List<Pending> batch) {
+                    private void commit(Connection connection, List<Pending> batch) throws SQLException {
+                        if (batch.isEmpty()) {
+                            return;
+                        }
                         List<Object> items = new ArrayList<>();
                         for (Pending pending : batch) {
                             items.add(pending.item());
                         }
+                        long left = Math.max(LEAST_MS, batch.stream().mapToLong(Pending::left).min().orElseThrow());
                         List<Object> results;
-                        try (Connection connection = dataSource.getConnection()) {
-                            try {
-                                connection.setNetworkTimeout(Runnable::run, (int) Store.WRITE_DEADLINE_MS);
-                                connection.setAutoCommit(false);
+                        try {
+                            // Its own transaction, so one round trip: lock, preconditions, inserts and notify run in the server.
+                            results = Store.limited(connection, left, Store.WRITE_DEADLINE_MS, limited -> {
                                 try (PreparedStatement statement =
-                                        connection.prepareStatement("SELECT eventstore_append_batch(?::jsonb, ?)")) {
+                                        limited.prepareStatement("SELECT eventstore_append_batch_v1(?::jsonb, ?)")) {
                                     statement.setString(1, objectMapper.writeValueAsString(items));
-                                    statement.setLong(2, APPEND_LOCK);
+                                    statement.setLong(2, Store.APPEND_LOCK);
                                     try (ResultSet rows = statement.executeQuery()) {
                                         rows.next();
-                                        results = objectMapper.readValue(rows.getString(1), List.class);
+                                        return objectMapper.readValue(rows.getString(1), List.class);
                                     }
                                 }
-                                connection.commit();
-                            } catch (SQLException e) {
-                                rollback(connection);
-                                fail(batch, failed("failed to append events", e));
-                                return;
-                            }
+                            });
                         } catch (SQLException e) {
-                            fail(batch, failed("failed to obtain a connection", e));
-                            return;
-                        } catch (RuntimeException e) {
-                            fail(batch, e);
+                            // After a lost connection nobody knows whether the batch is stored: sent again, it would refuse itself.
+                            if (batch.size() == 1 || Store.classify(e) == Failure.Kind.TRANSIENT) {
+                                throw e;
+                            }
+                            // The statement as a whole failed (a payload the store refuses): each append answers for itself.
+                            for (Pending pending : batch) {
+                                try {
+                                    commit(connection, List.of(pending));
+                                } catch (SQLException own) {
+                                    fail(List.of(pending), failed("failed to append events", own));
+                                }
+                            }
                             return;
                         }
-                        signalAppend();
+                        SQLException readOnly = null;
                         for (int i = 0; i < batch.size(); i++) {
                             Pending pending = batch.get(i);
                             Map<String, Object> result = (Map<String, Object>) results.get(i);
@@ -548,15 +528,14 @@ final class PostgresBootstrap {
                                 pending.result().complete(events(pending.candidates(), (List<Map<String, Object>>) written));
                             } else {
                                 pending.result().completeExceptionally(refused(result));
+                                if (Store.READ_ONLY.equals(result.get("state"))) {
+                                    readOnly = new SQLException(String.valueOf(result.get("message")), Store.READ_ONLY);
+                                }
                             }
                         }
-                    }
-
-                    private static void rollback(Connection connection) {
-                        try {
-                            connection.rollback();
-                        } catch (SQLException closed) {
-                            // the connection is gone; the transaction ended with it
+                        // Every append has its answer by now; the connection is the one to be left.
+                        if (readOnly != null) {
+                            throw readOnly;
                         }
                     }
 
@@ -638,73 +617,23 @@ final class PostgresBootstrap {
 
                     @Override
                     public void read(String subject, Set<Option> options, Consumer<Event> eventConsumer) {
-                        try (Connection connection = dataSource.getConnection()) {
-                            read(connection, subject, options, eventConsumer);
+                        List<Event> events = new ArrayList<>();
+                        try {
+                            reads.within(Store.READ_DEADLINE_MS, connection -> {
+                                read(connection, subject, options, events::add);
+                                return null;
+                            });
                         } catch (SQLException e) {
                             throw failed("failed to read events", e);
                         }
+                        // The connection is back in its pool before anything else is done with the events.
+                        events.forEach(eventConsumer);
                     }
 
-                    /**
-                     * Streams matching events, then waits for later ones until the calling thread is interrupted -
-                     * the blocking contract {@code EventHandlingProcessor} drives.
-                     */
+                    /** The subscriptions of this app read through {@link Store#observe}; the framework's own handlers are not used. */
                     @Override
                     public void observe(String subject, Set<Option> options, Consumer<Event> eventConsumer) {
-                        Long cursor = lowerBound(options);
-                        Set<Option> base = new LinkedHashSet<>();
-                        for (Option option : options) {
-                            if (!(option instanceof Option.LowerBoundInclusive)
-                                    && !(option instanceof Option.LowerBoundExclusive)) {
-                                base.add(option);
-                            }
-                        }
-
-                        try {
-                            while (true) {
-                                Set<Option> current = new LinkedHashSet<>(base);
-                                if (cursor != null) {
-                                    current.add(new Option.LowerBoundExclusive(String.valueOf(cursor)));
-                                }
-
-                                long seen = appendCount();
-                                List<Event> batch = new ArrayList<>();
-                                read(subject, current, batch::add);
-                                for (Event event : batch) {
-                                    eventConsumer.accept(event);
-                                    cursor = Long.parseLong(event.id());
-                                }
-
-                                if (batch.isEmpty()) {
-                                    awaitAppend(seen);
-                                }
-                            }
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            throw new ClientException.InterruptedException("observation interrupted", e);
-                        }
-                    }
-
-                    // This process's appends wake the feeds at once; the poll interval only bounds the wait for appends by others.
-                    private void signalAppend() {
-                        synchronized (appended) {
-                            appends++;
-                            appended.notifyAll();
-                        }
-                    }
-
-                    private long appendCount() {
-                        synchronized (appended) {
-                            return appends;
-                        }
-                    }
-
-                    private void awaitAppend(long seen) throws InterruptedException {
-                        synchronized (appended) {
-                            if (appends == seen) {
-                                appended.wait(pollInterval.toMillis());
-                            }
-                        }
+                        throw new UnsupportedOperationException("the feeds of this app read through Store.observe");
                     }
 
                     private void read(Connection connection, String subject, Set<Option> options, Consumer<Event> eventConsumer)
@@ -809,18 +738,6 @@ final class PostgresBootstrap {
                         }
                     }
 
-                    private static Long lowerBound(Set<Option> options) {
-                        for (Option option : options) {
-                            if (option instanceof Option.LowerBoundExclusive bound) {
-                                return Long.parseLong(bound.id());
-                            }
-                            if (option instanceof Option.LowerBoundInclusive bound) {
-                                return Long.parseLong(bound.id()) - 1;
-                            }
-                        }
-                        return null;
-                    }
-
                     /** The framework maps a 409 onto {@code ConcurrencyException}; the category marks it a lost race. */
                     private static ClientException violated(String message) {
                         return new ClientException.HttpException.HttpClientException("state conflict: " + message, 409);
@@ -847,7 +764,13 @@ final class PostgresBootstrap {
     }
 
     static String readme(String appName, String domain) {
-        return Bootstrap.readme(appName, domain)
+        String upgrade = """
+                - Upgrade from an app that was generated before 0.3: stop it before the new one starts, once. The new one adds
+                  columns to `eventstore`, and the older one misreads rows at that moment. The database of the older one has the
+                  password `app`. Change it while the old stack runs:
+                  `docker compose exec postgres psql -U app -c "ALTER USER app PASSWORD '...'"`, and set `POSTGRES_PASSWORD` to it.
+                """;
+        return Bootstrap.readme(appName, domain, Bootstrap.deployReadme("POSTGRES_PASSWORD", "long and random", upgrade))
                 .replace(
                         "[EventSourcingDB](https://www.eventsourcingdb.io/), with MongoDB read models.",
                         "PostgreSQL as the event store, with MongoDB read models.")

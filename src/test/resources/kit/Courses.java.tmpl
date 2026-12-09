@@ -1,0 +1,119 @@
+package {{pkg}}.support;
+
+import static {{pkg}}.support.Kit.*;
+
+import java.util.*;
+import java.util.concurrent.*;
+
+/** The example app courses as its callers see it, and every stored event in the order of the store. */
+public final class Courses {
+
+    public static final String POLICY = "policy_bill_and_tell_1";
+    public static final String OPENED = "courses.course.course-opened";
+    public static final String BOOKED = "courses.enrolment.seat-booked";
+    public static final String RAISED = "courses.invoice.invoice-raised";
+    public static final String WRITTEN = "courses.notice.notice-written";
+
+    private Courses() {}
+
+    public static List<Subscription.Event> events() {
+        Set<String> subjects = new LinkedHashSet<>();
+        store().recent(10_000).forEach(row -> subjects.add("/" + row.get("aggregate") + "/" + row.get("aggregate_id")));
+        List<Subscription.Event> out = new ArrayList<>();
+        subjects.forEach(subject -> out.addAll(store().load(subject)));
+        out.sort(Comparator.comparingLong(Subscription.Event::position));
+        return out;
+    }
+
+    public static List<Subscription.Event> events(String type) {
+        return events().stream().filter(event -> event.type().equals(type)).toList();
+    }
+
+    /** One field of every event of a type. */
+    public static List<Object> each(String type, String field) {
+        return new ArrayList<>(events(type).stream().map(event -> event.payload().get(field)).toList());
+    }
+
+    public static String last(Subscription.Event event) {
+        return event.type().substring(event.type().lastIndexOf('.') + 1);
+    }
+
+    public static List<String> types() {
+        return events().stream().map(Courses::last).toList();
+    }
+
+    public static Map<String, Object> with(Map<String, Object> first, Object... more) {
+        first.putAll(map(more));
+        return first;
+    }
+
+    public static Answered open(Object... more) throws Exception {
+        return post("/enrolment/open-course", with(map("title", "Yoga", "seats", 5, "minimum", 1), more));
+    }
+
+    public static String opened(Object... more) throws Exception {
+        return (String) open(more).body().get("id");
+    }
+
+    public static Answered book(Object course, String student, Object price) throws Exception {
+        return post("/enrolment/book-seat", map("course", course, "student", student, "price", price));
+    }
+
+    public static Answered guest(Object course, String student, Object... more) throws Exception {
+        return post("/enrolment/book-guest", with(map("course", course, "student", student), more));
+    }
+
+    /** A booking as a store of before has it, past every rule. */
+    public static void booked(Object course, String student, Object... more) {
+        String booking = course + "-" + student;
+        append("/enrolment/" + booking, BOOKED, with(map("booking", booking, "course", course, "student", student, "price", 1, "channel", "web"), more));
+    }
+
+    public static List<Object> told(Answered answer) {
+        return Arrays.asList(answer.status(), answer.body().get("message"), answer.body().get("details"));
+    }
+
+    public static Object code(Answered answer) {
+        Object invariant = answer.body().get("details") instanceof Map<?, ?> details ? details.get("invariant") : null;
+        return answer.status() == 200 ? 200 : answer.status() + " " + answer.code() + (invariant == null ? "" : " " + invariant);
+    }
+
+    public static Object send(String command, Object... data) throws Exception {
+        return code(post("/enrolment/" + command, map(data)));
+    }
+
+    public static List<Map<String, Object>> rows(String path) throws Exception {
+        return (List<Map<String, Object>>) get(path).body().get("items");
+    }
+
+    /** Waits until a subscription is done with every event stored so far. */
+    public static boolean settled(Subscription.Definition definition) throws Exception {
+        long newest = events().stream().filter(event -> definition.types().containsKey(event.type())).mapToLong(Subscription.Event::position).max().orElse(-1);
+        return until(20_000, () -> newest < 0 || cursor().load(definition.id()) instanceof Long at && at >= newest);
+    }
+
+    public static List<Object> state(Subscription.Definition definition) {
+        var status = database().getCollection("subscriptions").find(new org.bson.Document("_id", definition.id())).first();
+        return Arrays.asList(status.get("state"), status.get("attempts"));
+    }
+
+    /** Hands a stored event to a subscription as its feed does. */
+    public static void deliver(Subscription.Definition definition, Subscription.Event event) {
+        definition.handle(JSON.convertValue(event.payload(), definition.types().get(event.type())), event);
+    }
+
+    /** All calls at the same time. */
+    public static List<Answered> together(int count, java.util.function.IntFunction<Callable<Answered>> call) throws Exception {
+        try (ExecutorService threads = Executors.newFixedThreadPool(count)) {
+            List<Callable<Answered>> calls = new ArrayList<>();
+            for (int n = 0; n < count; n++) {
+                calls.add(call.apply(n));
+            }
+            List<Answered> out = new ArrayList<>();
+            for (Future<Answered> one : threads.invokeAll(calls)) {
+                out.add(one.get());
+            }
+            return out;
+        }
+    }
+}

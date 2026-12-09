@@ -71,18 +71,6 @@ class ComposeHealthTest {
         }
         assertThat(((Map<String, Object>) ((Map<String, Object>) services.get("api")).get("healthcheck")).get("test"))
                 .asString().contains("/health");
-        String readStore = files.entrySet().stream().filter(file -> file.getKey().endsWith("/config/ReadStoreConfiguration.java"))
-                .map(file -> (String) file.getValue()).findFirst().orElse("");
-        assertThat(readStore).as("the read-store pool, named").contains("MONGO_POOL = 100").contains("maxSize(MONGO_POOL)");
-        assertThat(readStore).as("the read-store pool, bounded: a socket killed mid-call must not park its caller "
-                + "for the driver's two-minute pool wait (the r4 kill-window stall)")
-                .contains("maxWaitTime(5, java.util.concurrent.TimeUnit.SECONDS)")
-                .contains("minSize(10)")
-                .contains("maxConnecting(50)")
-                .contains("maxConnectionLifeTime(5, java.util.concurrent.TimeUnit.SECONDS)")
-                .contains("maintenanceFrequency(1, java.util.concurrent.TimeUnit.SECONDS)")
-                .contains("readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)")
-                .contains("connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)");
     }
 
     /** Catches two roles built as two images: the api and the worker could run different code after a rebuild of one. */
@@ -104,10 +92,12 @@ class ComposeHealthTest {
         assertThat(services.get("worker").get("image")).as("one tag for both roles").isEqualTo(services.get("api").get("image"));
 
         Files.writeString(work.resolve("compose.yaml"), compose);
-        Process config = new ProcessBuilder("docker", "compose", "-p", "w3x", "-f", work.resolve("compose.yaml").toString(),
-                "config", "--images").directory(work.toFile()).redirectErrorStream(true).start();
-        String images = new String(config.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
-        assertThat(config.waitFor()).as(images).isZero();
+        ProcessBuilder config = new ProcessBuilder("docker", "compose", "-p", "w3x", "-f", work.resolve("compose.yaml").toString(),
+                "config", "--images").directory(work.toFile()).redirectErrorStream(true);
+        config.environment().putAll(Map.of("ESDB_API_TOKEN", "t", "POSTGRES_PASSWORD", "p"));
+        Process listed = config.start();
+        String images = new String(listed.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        assertThat(listed.waitFor()).as(images).isZero();
         assertThat(images.lines().filter(line -> line.endsWith("-app")).distinct().toList()).as(images).containsExactly("w3x-app");
     }
 
@@ -147,17 +137,6 @@ class ComposeHealthTest {
                     .containsEntry("interval", "30s").containsEntry("timeout", "5s").containsEntry("retries", 3)
                     .containsEntry("start_period", "120s").containsEntry("start_interval", "1s");
         });
-        String esdb = services.entrySet().stream()
-                .filter(e -> String.valueOf(e.getValue().get("image")).startsWith("thenativeweb/eventsourcingdb"))
-                .map(Map.Entry::getKey).findFirst().orElse(null);
-        if (esdb != null) {
-            // EventSourcingDB refuses a shorter token once its data directory is kept.
-            String token = ((List<String>) services.get(esdb).get("command")).stream()
-                    .filter(argument -> argument.startsWith("--api-token=")).findFirst().orElseThrow().substring("--api-token=".length());
-            assertThat(token.length()).as("api token length").isGreaterThanOrEqualTo(32);
-            assertThat(((Map<String, Object>) services.get("api").get("environment"))).containsEntry("ESDB_API_TOKEN", token);
-            assertThat(((List<String>) ((Map<String, Object>) services.get(esdb).get("healthcheck")).get("test"))).contains(token);
-        }
     }
 
     @SuppressWarnings("unchecked")

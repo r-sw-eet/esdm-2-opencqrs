@@ -12,7 +12,9 @@ public record StateMachine(
         String initial,
         List<State> states,
         List<Transition> transitions,
-        List<Admit> admits) {
+        List<Admit> admits,
+        List<String> neutral,
+        String name) {
 
     /** evolve: an event moves the machine to a state. */
     public record State(String name, boolean isFinal) {}
@@ -36,6 +38,18 @@ public record StateMachine(
                 .filter(a -> a.command().equals(command))
                 .findFirst()
                 .orElse(null);
+    }
+
+    /** The states a command is allowed in: its {@code from}, or every state that is not final (proposal 0001 section 2). */
+    public List<String> admittedIn(String command) {
+        Admit admit = admitFor(command);
+        return admit != null && !admit.from().isEmpty()
+                ? admit.from()
+                : states.stream().filter(state -> !state.isFinal()).map(State::name).toList();
+    }
+
+    public List<String> finalStates() {
+        return states.stream().filter(State::isFinal).map(State::name).toList();
     }
 
     public List<String> stateNames() {

@@ -1,0 +1,832 @@
+package {{pkg}}.support;
+
+import com.mongodb.ErrorCategory;
+import com.mongodb.MongoNamespace;
+import com.mongodb.MongoWriteException;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoCursor;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.UpdateOptions;
+import {{pkg}}.support.ProcessManager.Definition;
+import {{pkg}}.support.ProcessManager.FeedEvent;
+import {{pkg}}.support.ProcessManager.Step;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+import org.bson.Document;
+import org.bson.conversions.Bson;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * The instances of one process manager in the read store: one step at a time per instance, the timer tick, the
+ * outbox, and the durable halt with its inbox. Every write touches only the fields of its own lane.
+ */
+public final class ProcessEngine {
+
+    /** Guard misses of one event step before it fails as transient: a lost race is retried, never counted. */
+    public static final int COMMIT_RACES = 16;
+
+    /** Commands in flight at once across all instances, so a burst of due timers cannot flood the write side. */
+    public static final int MAX_DISPATCHES = 8;
+
+    /** The poll behind the exact wake: what another worker, a failed write or a repair left in the store. */
+    public static final long TICK_MS = 250;
+
+    /** The longest wait for a due timer; after it the due time is read again. */
+    public static final long MAX_WAKE_MS = 3_600_000;
+
+    /** Instances of one read of the tick, and at most this many that wait for their turn. */
+    public static final int TICK_PAGE = 1_000;
+
+    private static final Logger log = LoggerFactory.getLogger(ProcessEngine.class);
+
+    // Null matches a missing field too; an older release may have stored false.
+    private static final Bson LIVE = Filters.in("halted", null, false);
+    private static final Semaphore DISPATCHES = new Semaphore(MAX_DISPATCHES);
+
+    /** Sends one outbox command through the write side. */
+    public interface Sender {
+        void send(String type, Map<String, Object> data, Map<String, Object> meta);
+    }
+
+    private final Definition definition;
+    private final MongoDatabase database;
+    private final MongoCollection<Document> instances;
+    private final MongoCollection<Document> inbox;
+    private final Sender sender;
+    private final Subscription.Feed feed;
+    private final ExecutorService work = Executors.newVirtualThreadPerTaskExecutor();
+    private final Lanes lanes = new Lanes();
+    private final Set<String> sending = ConcurrentHashMap.newKeySet();
+    private final Set<String> firing = ConcurrentHashMap.newKeySet();
+    private final Set<String> draining = ConcurrentHashMap.newKeySet();
+    // Outbox command -> its failed sends and the next attempt: pacing only, the count is stored with the instance.
+    final Map<String, Pause> pauses = new ConcurrentHashMap<>();
+
+    private record Pause(int attempts, long notBefore) {}
+
+    // Between two attempts of a step or a write; over once the engine stops.
+    private final Failure.Attempts attempts = new Failure.Attempts();
+
+    public ProcessEngine(Definition definition, MongoDatabase database, Sender sender, Subscription.Feed feed) {
+        this.feed = feed;
+        this.definition = definition;
+        this.database = database;
+        this.instances = database.getCollection(definition.collection());
+        this.inbox = database.getCollection(definition.inbox());
+        this.sender = sender;
+    }
+
+    /** One step at a time per instance, in the order they came; other instances go on side by side. */
+    private static final class Lanes {
+        private static final class Lane {
+            final ReentrantLock lock = new ReentrantLock(true);
+            int users;
+        }
+
+        private final Map<String, Lane> lanes = new ConcurrentHashMap<>();
+
+        <T> T serial(String instance, java.util.function.Supplier<T> task) {
+            Lane lane = lanes.compute(instance, (key, open) -> {
+                Lane used = open == null ? new Lane() : open;
+                used.users++;
+                return used;
+            });
+            try {
+                lane.lock.lockInterruptibly();
+            } catch (InterruptedException stopped) {
+                release(instance);
+                Thread.currentThread().interrupt();
+                throw new Failure.Stopped("interrupted while waiting for instance " + instance);
+            }
+            try {
+                return task.get();
+            } finally {
+                lane.lock.unlock();
+                release(instance);
+            }
+        }
+
+        private void release(String instance) {
+            lanes.compute(instance, (key, open) -> --open.users == 0 ? null : open);
+        }
+    }
+
+    // ---- the record -----------------------------------------------------------------------------
+
+    private static Bson byId(String instance) {
+        return Filters.eq("_id", instance);
+    }
+
+    private Document load(String instance) {
+        return ProcessManager.stored(definition, instances.find(byId(instance)).first());
+    }
+
+    /** What the lanes ask of a record before a step; it reads a record no step can use. */
+    private record Outline(boolean halted, boolean parked, boolean owes) {}
+
+    private Outline outline(String instance) {
+        Document raw = instances.find(byId(instance)).projection(new Document("halted", 1).append("parked", 1).append("outbox.id", 1)).first();
+        return raw == null ? new Outline(false, false, false)
+                : new Outline(raw.get("halted") != null && !Boolean.FALSE.equals(raw.get("halted")), Boolean.TRUE.equals(raw.get("parked")),
+                        raw.get("outbox") instanceof List<?> outbox && !outbox.isEmpty());
+    }
+
+    /** How a step's write is guarded: an event advances the position, a timer keeps it and names its arming. */
+    public record Guard(long position, String timer, String armingId) {
+        public static Guard event(long position) {
+            return new Guard(position, null, null);
+        }
+    }
+
+    // Outbox, counts, parking and halting belong to other lanes; a stale copy must not overwrite them.
+    private static final Set<String> FOREIGN = Set.of("_id", "outbox", "failures", "stepFailures", "failingStep", "parked", "halted");
+
+    /** 0006 section 5: one guarded update; false on a guard miss, and then the caller reads again. */
+    public boolean commit(Step step, Guard guard) {
+        step.warnings().forEach(warning -> log.warn("process manager {}: {}", definition.name(), warning));
+        Document fields = new Document(step.instance());
+        FOREIGN.forEach(fields::remove);
+        boolean event = guard.timer() == null;
+        if (!event) {
+            // It moves no position, and a record without one is not to look like one that never started.
+            fields.remove("position");
+        }
+        Bson moved = event ? Filters.or(Filters.lt("position", guard.position()), Filters.eq("position", null))
+                : Filters.and(guard.position() == ProcessManager.NO_POSITION
+                                ? Filters.in("position", ProcessManager.NO_POSITION, null) : Filters.eq("position", guard.position()),
+                        Filters.eq("timers." + guard.timer() + ".armingId", guard.armingId()), Filters.ne("parked", true));
+        Document update = new Document("$set", fields);
+        if (!step.commands().isEmpty()) {
+            update.append("$push", new Document("outbox", new Document("$each", step.commands())));
+        }
+        if (event) {
+            Document insert = new Document("halted", null);
+            if (step.commands().isEmpty()) {
+                insert.append("outbox", List.of());
+            }
+            update.append("$setOnInsert", insert);
+        }
+        try {
+            com.mongodb.client.result.UpdateResult result = instances.updateOne(
+                    Filters.and(byId(step.instance().getString("_id")), LIVE, moved), update, new UpdateOptions().upsert(event));
+            boolean applied = result.getMatchedCount() > 0 || result.getUpsertedId() != null;
+            if (applied && step.instance().get("nextDue") != null) {
+                wakeAt(Instant.parse(step.instance().getString("nextDue")).toEpochMilli());
+            }
+            return applied;
+        } catch (MongoWriteException failure) {
+            if (failure.getError().getCategory() == ErrorCategory.DUPLICATE_KEY) {
+                return false;
+            }
+            throw failure;
+        }
+    }
+
+    private Document insertable(String instance) {
+        Document fresh = ProcessManager.fresh(definition, instance);
+        fresh.remove("_id");
+        return fresh;
+    }
+
+    /** Counts a failure that is not transient; a lost count would give a fourth attempt. */
+    private void strike(String instance, Document fields) {
+        waitOut(() -> instances.updateOne(byId(instance),
+                new Document("$set", fields).append("$setOnInsert", insertable(instance)), new UpdateOptions().upsert(true)));
+    }
+
+    /** Waits for a read store that is out of reach; what it refuses goes to the caller. */
+    private void waitOut(Runnable write) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                write.run();
+                return;
+            } catch (RuntimeException failure) {
+                if (Failure.interrupted(failure) || Failure.classify(failure) != Failure.Kind.TRANSIENT) {
+                    throw failure;
+                }
+                sleep(Failure.delay(attempt));
+            }
+        }
+    }
+
+    private void sleep(long millis) {
+        try {
+            attempts.pause(millis);
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            throw new Failure.Stopped("interrupted between two attempts");
+        }
+    }
+
+    // What fails once the stop has interrupted it is not a failure of the step, even when it swallowed the interrupt.
+    private boolean stopping(Throwable failure) {
+        return interrupted || Failure.interrupted(failure);
+    }
+
+    /** The count belongs to one step, so a different step starts again at one. */
+    private int strikeStep(String instance, String step) {
+        Document stored = instances.find(byId(instance)).projection(new Document("failingStep", 1).append("stepFailures", 1)).first();
+        int failures = stored != null && step.equals(stored.get("failingStep")) && stored.get("stepFailures") instanceof Number before
+                ? before.intValue() + 1 : 1;
+        strike(instance, new Document("stepFailures", failures).append("failingStep", step));
+        return failures;
+    }
+
+    /** Clears the count of a step that went through; a count another step owns stays. */
+    private void forgive(Document before, String instance, String step) {
+        if (before != null && step.equals(before.get("failingStep"))) {
+            instances.updateOne(Filters.and(byId(instance), Filters.eq("failingStep", step)),
+                    new Document("$unset", new Document("stepFailures", "").append("failingStep", "")));
+        }
+    }
+
+    private void halt(String instance, Registry.EventRef command, Registry.EventRef event, String error, int attempts) {
+        log.error("CRITICAL: instance {} of {} halted: {}; ops retry-instance {} {} tries it again", instance, definition.name(), error,
+                definition.id(), instance);
+        Document insert = insertable(instance);
+        insert.remove("halted");
+        waitOut(() -> Registry.haltProcess(instances, Filters.and(byId(instance), LIVE), insert, command, event, error, attempts));
+    }
+
+    /**
+     * Counts a failure of a step on the instance; a transient one, or one the store refuses to count, is thrown.
+     * Returns the count, or -1 once the instance halted.
+     */
+    private int failed(String instance, String step, Registry.EventRef event, Throwable failure, Runnable beforeHalt) {
+        if (stopping(failure) || Failure.classify(failure) == Failure.Kind.TRANSIENT) {
+            throw Failure.rethrow(failure);
+        }
+        try {
+            int failures = strikeStep(instance, step);
+            if (failures < Failure.DETERMINISTIC_ATTEMPTS) {
+                log.warn("process manager {}: instance {} failed on {} (failure {}/{}): {}", definition.name(), instance, step, failures,
+                        Failure.DETERMINISTIC_ATTEMPTS, Failure.describe(failure));
+                return failures;
+            }
+            beforeHalt.run();
+            halt(instance, null, event, Failure.describe(failure), failures);
+            return -1;
+        } catch (RuntimeException unrecorded) {
+            throw Failure.interrupted(unrecorded) || Failure.classify(unrecorded) == Failure.Kind.TRANSIENT
+                    ? unrecorded : Failure.rethrow(failure);
+        }
+    }
+
+    // ---- events ---------------------------------------------------------------------------------
+
+    /** A step lost COMMIT_RACES races in a row: the feed retries the event without counting it. */
+    static final class RacesLost extends RuntimeException implements Failure.SelfClassified {
+        private static final long serialVersionUID = 1L;
+
+        RacesLost(String instance, String event) {
+            super("instance " + instance + " lost " + COMMIT_RACES + " commit races in a row on " + event);
+        }
+
+        @Override
+        public Failure.Kind kind() {
+            return Failure.Kind.TRANSIENT;
+        }
+    }
+
+    /** One event of the feed, applied or parked behind a halt. */
+    public void handle(FeedEvent event) {
+        if (!definition.feed().contains(event.type())) {
+            return;
+        }
+        String instance = ProcessManager.key(definition, event.data());
+        if (instance == null) {
+            return;
+        }
+        boolean owes = lanes.serial(instance, () -> {
+            Outline seen = outline(instance);
+            if (seen.halted() || seen.parked()) {
+                park(instance, event);
+                return false;
+            }
+            return apply(instance, event);
+        });
+        if (owes) {
+            dispatchLater(instance);
+        }
+    }
+
+    /** An event for a halted instance waits in its inbox, in feed order; the mark saves a second read per feed event. */
+    public void park(String instance, FeedEvent event) {
+        Document entry = new Document("instance", instance).append("position", event.position())
+                .append("event", new Document("id", event.id()).append("position", event.position()).append("type", event.type())
+                        .append("time", event.time()).append("data", new Document(event.data())));
+        inbox.updateOne(byId(instance + ":" + event.id()), new Document("$setOnInsert", entry), new UpdateOptions().upsert(true));
+        instances.updateOne(byId(instance), new Document("$set", new Document("parked", true)));
+    }
+
+    /** True when the instance owes a command after the event. */
+    private boolean apply(String instance, FeedEvent event) {
+        String stepId = "event:" + event.id();
+        for (int races = 0; ; ) {
+            // Halted since the caller looked: the event waits in the inbox like every later one.
+            if (outline(instance).halted()) {
+                park(instance, event);
+                return false;
+            }
+            Document before;
+            Step step;
+            boolean applied;
+            try {
+                before = load(instance);
+                step = ProcessManager.onEvent(definition, before, event);
+                applied = step == null || commit(step, Guard.event(event.position()));
+            } catch (Throwable failure) {
+                int failures = failed(instance, stepId, new Registry.EventRef(event.id(), event.type()), failure, () -> park(instance, event));
+                if (failures < 0) {
+                    return false;
+                }
+                sleep(Failure.delay(failures));
+                continue;
+            }
+            if (!applied) {
+                if (++races >= COMMIT_RACES) {
+                    throw new RacesLost(instance, event.id());
+                }
+                continue;
+            }
+            forgive(before, instance, stepId);
+            return step != null && !step.instance().getList("outbox", Object.class).isEmpty();
+        }
+    }
+
+    /** After a repair: the outbox goes out first, then the parked events in feed order. */
+    private void drainInbox(String instance) {
+        Outline seen = outline(instance);
+        if (seen.halted() || seen.owes()) {
+            return;
+        }
+        List<Document> parked = inbox.find(Filters.eq("instance", instance)).sort(new Document("position", 1)).limit(100).into(new ArrayList<>());
+        if (parked.isEmpty()) {
+            instances.updateOne(byId(instance), new Document("$unset", new Document("parked", "")));
+            // Another worker may have parked an event since the read: the mark goes back so the next tick drains it.
+            if (inbox.countDocuments(Filters.eq("instance", instance)) > 0) {
+                instances.updateOne(byId(instance), new Document("$set", new Document("parked", true)));
+            }
+            return;
+        }
+        for (Document entry : parked) {
+            if (attempts.over()) {
+                return;
+            }
+            Document event = entry.get("event", Document.class);
+            boolean owes = apply(instance, new FeedEvent(event.getString("id"), ((Number) event.get("position")).longValue(),
+                    event.getString("type"), event.getString("time"), event.get("data", Document.class)));
+            // The event that halted stays parked: a retry tries it again, a skip drops it.
+            if (outline(instance).halted()) {
+                return;
+            }
+            inbox.deleteOne(byId(entry.getString("_id")));
+            if (owes) {
+                // The next tick goes on with the inbox once these are out.
+                dispatchLater(instance);
+                return;
+            }
+        }
+    }
+
+    // ---- commands -------------------------------------------------------------------------------
+
+    private boolean waits(String command) {
+        Pause pause = pauses.get(command);
+        return pause != null && pause.notBefore() > System.currentTimeMillis();
+    }
+
+    /** What the instance owes, in outbox order: a command that has to wait holds back the ones behind it. */
+    public void dispatch(String instance) {
+        Document stored = load(instance);
+        if (stored == null || stored.get("halted") != null) {
+            return;
+        }
+        int failures = stored.get("failures") instanceof Number counted ? counted.intValue() : 0;
+        for (Document command : stored.getList("outbox", Document.class)) {
+            String id = command.getString("id");
+            if (attempts.over() || waits(id)) {
+                return;
+            }
+            Throwable failure = send(command);
+            if (failure == null) {
+                pauses.remove(id);
+                failures = 0;
+                instances.updateOne(byId(instance), new Document("$pull", new Document("outbox", new Document("id", id)))
+                        .append("$unset", new Document("failures", "")));
+                continue;
+            }
+            if (stopping(failure)) {
+                throw Failure.rethrow(failure);
+            }
+            Pause before = pauses.get(id);
+            int attempts = before == null ? 1 : before.attempts() + 1;
+            pauses.put(id, new Pause(attempts, System.currentTimeMillis() + Failure.delay(attempts)));
+            // A lost race or a store out of reach is retried without end; anything else counts.
+            if (Failure.classify(failure) != Failure.Kind.TRANSIENT) {
+                failures++;
+                strike(instance, new Document("failures", failures));
+                if (failures >= Failure.DETERMINISTIC_ATTEMPTS) {
+                    pauses.remove(id);
+                    halt(instance, new Registry.EventRef(id, command.getString("command")), null, Failure.describe(failure), failures);
+                    return;
+                }
+            }
+            log.warn("process manager {}: {} will be sent again in {} ms: {}", definition.name(), id, Failure.delay(attempts),
+                    Failure.describe(failure));
+            return;
+        }
+    }
+
+    // Null once the command is answered; a domain refusal is the answer, so the reaction is done.
+    private Throwable send(Document command) {
+        String id = command.getString("id");
+        try {
+            sender.send(command.getString("type"), command.get("data", Document.class), Write.caused(id));
+            log.info("process manager {}: {} accepted", definition.name(), id);
+            return null;
+        } catch (Throwable failure) {
+            if (Failure.classify(failure) == Failure.Kind.REFUSAL) {
+                log.warn("process manager {}: {} rejected: {}", definition.name(), id, Failure.describe(failure));
+                return null;
+            }
+            return failure;
+        }
+    }
+
+    // The outbox is committed with the step, so its commands go out after the feed moved on; a crash leaves them to the tick.
+    private void dispatchLater(String instance) {
+        if (sending.add(instance)) {
+            alone(instance, "dispatch", sending, () -> {
+                // A step that commits from here on starts a dispatch of its own.
+                sending.remove(instance);
+                try {
+                    DISPATCHES.acquire();
+                } catch (InterruptedException stopped) {
+                    throw new Failure.Stopped("interrupted while waiting to send");
+                }
+                try {
+                    dispatch(instance);
+                } finally {
+                    DISPATCHES.release();
+                }
+            });
+        }
+    }
+
+    // One instance that fails holds up no other one.
+    private Future<?> alone(String instance, String what, Set<String> queued, Runnable task) {
+        try {
+            return work.submit(() -> {
+                try {
+                    lanes.serial(instance, () -> {
+                        if (!attempts.over()) {
+                            task.run();
+                        }
+                        return null;
+                    });
+                } catch (Throwable failure) {
+                    if (!attempts.over()) {
+                        log.error("process manager {}: {} of {} failed: {}", definition.name(), what, instance, Failure.describe(failure));
+                    }
+                } finally {
+                    queued.remove(instance);
+                }
+            });
+        } catch (RejectedExecutionException stopping) {
+            queued.remove(instance);
+            return java.util.concurrent.CompletableFuture.completedFuture(null);
+        }
+    }
+
+    // ---- timers and the tick --------------------------------------------------------------------
+
+    /** Every due timer of one instance, read inside its lane so no feed step is overtaken. */
+    private void fireDue(String instance, String now) {
+        Document current;
+        List<Map.Entry<String, Object>> due;
+        try {
+            current = load(instance);
+            if (current == null || current.get("halted") != null || Boolean.TRUE.equals(current.get("parked"))) {
+                return;
+            }
+            due = current.get("timers", Document.class).entrySet().stream()
+                    .filter(timer -> ((Document) timer.getValue()).getString("due").compareTo(now) <= 0)
+                    .sorted(Comparator.comparing(timer -> ((Document) timer.getValue()).getString("due"))).toList();
+        } catch (Throwable failure) {
+            failed(instance, "timers", null, failure, () -> {});
+            return;
+        }
+        long position = ProcessManager.position(current);
+        for (Map.Entry<String, Object> timer : due) {
+            if (attempts.over()) {
+                return;
+            }
+            String armingId = ((Document) timer.getValue()).getString("armingId");
+            String stepId = "timer:" + timer.getKey() + ":" + armingId;
+            Step step;
+            try {
+                step = ProcessManager.onTimer(definition, current, timer.getKey(), armingId);
+                // A guard miss means another worker fired or moved the instance; this stale view must fire nothing more.
+                if (step != null && !commit(step, new Guard(position, timer.getKey(), armingId))) {
+                    return;
+                }
+            } catch (Throwable failure) {
+                failed(instance, stepId, new Registry.EventRef(armingId, "timer:" + timer.getKey()), failure, () -> {});
+                return;
+            }
+            forgive(current, instance, stepId);
+            if (step != null) {
+                current = step.instance();
+            }
+        }
+    }
+
+    /** Fires due timers, sends what is owed and drains repaired inboxes; returns once the timers it found have fired. */
+    public void tick() {
+        settle(startTick());
+    }
+
+    private static void settle(List<Future<?>> started) {
+        for (Future<?> task : started) {
+            try {
+                task.get();
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                throw new Failure.Stopped("interrupted in a tick");
+            } catch (ExecutionException reported) {
+                // logged by the task itself
+            }
+        }
+    }
+
+    private static final Document ID_ONLY = new Document("_id", 1);
+
+    // A halted instance fires nothing, and one with an inbox fires after it.
+    private static Bson due(String by) {
+        return Filters.and(Filters.ne("nextDue", null), Filters.lte("nextDue", by), LIVE, Filters.ne("parked", true));
+    }
+
+    /** The newest event at the time {@code at}: once the feed has reached it, what was due then has met every event before it. */
+    private record Mark(String at, long newest) {}
+
+    private Mark mark;
+    private Pause unread;
+
+    /**
+     * The time by which due timers may fire now, or null for none. The mark stays until the feed has passed it, since
+     * under steady traffic the feed never reaches the newest event of the moment.
+     */
+    private String mayFireUntil() {
+        if (!feed.running()) {
+            return null;
+        }
+        // Read before the newest one: an event that is stored and handled between the two reads is no restored store.
+        Long reached = feed.reached();
+        if (reached == null) {
+            return null;
+        }
+        if (mark == null) {
+            String now = Times.now();
+            if (unread != null && unread.notBefore() > System.currentTimeMillis() || instances.find(due(now)).projection(ID_ONLY).first() == null) {
+                return null;
+            }
+            Long newest;
+            try {
+                newest = feed.newest();
+            } catch (RuntimeException failure) {
+                int tries = unread == null ? 1 : unread.attempts() + 1;
+                unread = new Pause(tries, System.currentTimeMillis() + Failure.delay(tries));
+                log.warn("process manager {}: due timers wait, the newest event was not read: {}", definition.name(), Failure.describe(failure));
+                return null;
+            }
+            unread = null;
+            if (newest == null || newest < reached) {
+                return null;
+            }
+            mark = new Mark(now, newest);
+        }
+        if (reached < mark.newest()) {
+            return null;
+        }
+        String until = mark.at();
+        mark = null;
+        return until;
+    }
+
+    // An instance still at work is passed over, so one that hangs delays no other one.
+    private List<Future<?>> startTick() {
+        List<Future<?>> started = new ArrayList<>();
+        if (attempts.over()) {
+            return started;
+        }
+        // Those that wait for their pause are passed over, so they hide nobody.
+        try (MongoCursor<Document> owing = instances.find(Filters.and(Filters.gt("outbox.id", ""), LIVE))
+                .projection(new Document("outbox.id", 1)).batchSize(TICK_PAGE).iterator()) {
+            while (owing.hasNext() && sending.size() < TICK_PAGE) {
+                Document instance = owing.next();
+                if (!waits(instance.getList("outbox", Document.class).getFirst().getString("id"))) {
+                    dispatchLater(instance.getString("_id"));
+                }
+            }
+        }
+        try (MongoCursor<Document> parked = instances.find(Filters.and(Filters.eq("parked", true), LIVE))
+                .projection(ID_ONLY).batchSize(TICK_PAGE).iterator()) {
+            while (parked.hasNext() && draining.size() < TICK_PAGE) {
+                String instance = parked.next().getString("_id");
+                if (draining.add(instance)) {
+                    alone(instance, "inbox", draining, () -> drainInbox(instance));
+                }
+            }
+        }
+        // Last, since the event store may take its time to name its newest event.
+        String until = mayFireUntil();
+        if (until == null) {
+            return started;
+        }
+        try (MongoCursor<Document> due = instances.find(due(until)).projection(ID_ONLY).batchSize(TICK_PAGE).iterator()) {
+            while (due.hasNext() && firing.size() < TICK_PAGE) {
+                String instance = due.next().getString("_id");
+                if (firing.add(instance)) {
+                    started.add(alone(instance, "timers", firing, () -> {
+                        fireDue(instance, until);
+                        if (outline(instance).owes()) {
+                            dispatchLater(instance);
+                        }
+                    }));
+                }
+            }
+        }
+        return started;
+    }
+
+    private final ReentrantLock wakeLock = new ReentrantLock();
+    private ScheduledExecutorService clock;
+    private ScheduledFuture<?> wake;
+    private long wakeAt = Long.MAX_VALUE;
+    private boolean settled;
+
+    /** Runs the sweep at a due time, or earlier; only an earlier wake replaces the pending one. */
+    private void wakeAt(long at) {
+        wakeLock.lock();
+        try {
+            if (clock == null || clock.isShutdown() || at >= wakeAt) {
+                return;
+            }
+            if (wake != null) {
+                wake.cancel(false);
+            }
+            wakeAt = at;
+            wake = clock.schedule(this::sweep, Math.clamp(at - System.currentTimeMillis(), 0, MAX_WAKE_MS), TimeUnit.MILLISECONDS);
+        } finally {
+            wakeLock.unlock();
+        }
+    }
+
+    // One thread runs the sweeps, so they never overlap; a failed one is logged and the next poll tries again.
+    private void sweep() {
+        wakeLock.lock();
+        try {
+            wakeAt = Long.MAX_VALUE;
+        } finally {
+            wakeLock.unlock();
+        }
+        try {
+            if (!settled) {
+                settleNextDue();
+                settled = true;
+            }
+            startTick();
+            Document earliest = instances.find(Filters.and(Filters.ne("nextDue", null), LIVE, Filters.ne("parked", true))).sort(new Document("nextDue", 1))
+                    .projection(new Document("nextDue", 1)).first();
+            if (earliest != null) {
+                long due = Instant.parse(earliest.getString("nextDue")).toEpochMilli();
+                long now = System.currentTimeMillis();
+                wakeAt(due > now ? due : now + TICK_MS);
+            }
+        } catch (Throwable failure) {
+            // An error too: the clock would end its schedule without a word.
+            if (!attempts.over() && !Failure.interrupted(failure)) {
+                log.error("process manager {}: the timer tick failed: {}", definition.name(), Failure.describe(failure));
+            }
+        }
+    }
+
+    /** Records of an older release hold timers but no nextDue, which the tick selects on: it is written once at start. */
+    private void settleNextDue() {
+        for (Document raw : instances.find(Filters.exists("nextDue", false))) {
+            String nextDue;
+            try {
+                nextDue = ProcessManager.stored(definition, raw).getString("nextDue");
+            } catch (RuntimeException unreadable) {
+                // The tick takes it up at once and counts the failure on this instance.
+                nextDue = Times.now();
+            }
+            instances.updateOne(Filters.and(Filters.eq("_id", raw.get("_id")), Filters.exists("nextDue", false)),
+                    new Document("$set", new Document("nextDue", nextDue)));
+        }
+    }
+
+    /** The collections and the two indexes the tick reads by. */
+    public void prepare() {
+        String former = "process_" + definition.name().replace('-', '_');
+        List<String> names = database.listCollectionNames().into(new ArrayList<>());
+        if (names.contains(former) && !names.contains(definition.collection())) {
+            database.getCollection(former).renameCollection(new MongoNamespace(database.getName(), definition.collection()));
+        }
+        instances.createIndex(new Document("nextDue", 1));
+        instances.createIndex(new Document("outbox.id", 1));
+        familyShape();
+    }
+
+    // Records of the first releases: epoch due times, "name" for "command", "replay" for "parked", 0 for "not known".
+    private void familyShape() {
+        Map<String, String> types = new java.util.HashMap<>();
+        definition.reactions().forEach(reaction -> reaction.emits().forEach(emit -> types.put(emit.command(), emit.type())));
+        for (Document raw : instances.find(Filters.or(Filters.exists("retiredAt", false), Filters.type("nextDue", org.bson.BsonType.INT64),
+                Filters.exists("owes"), Filters.exists("replay"))).into(new ArrayList<>())) {
+            if (!(raw.get("timers", new Document()) instanceof Document timers) || timers.containsValue(null)) {
+                continue;
+            }
+            Document set = new Document("retiredAt", raw.get("retiredAt"));
+            timers.values().forEach(timer -> {
+                if (((Document) timer).get("due") instanceof Number millis) {
+                    ((Document) timer).put("due", Times.text(Instant.ofEpochMilli(millis.longValue())));
+                }
+            });
+            List<Document> outbox = new ArrayList<>(raw.getList("outbox", Document.class, List.of()));
+            outbox.replaceAll(owed -> {
+                Object command = owed.get("command") != null ? owed.get("command") : owed.get("name");
+                return new Document("id", owed.get("id")).append("command", command).append("type", types.get(String.valueOf(command)))
+                        .append("data", owed.get("data"));
+            });
+            set.append("timers", timers).append("nextDue", ProcessManager.nextDue(timers)).append("outbox", outbox);
+            if (Boolean.TRUE.equals(raw.get("replay"))) {
+                set.append("parked", true);
+            }
+            instances.updateOne(Filters.eq("_id", raw.get("_id")), new Document("$set", set)
+                    .append("$unset", new Document("owes", "").append("replay", "").append("reactionFailures", "")));
+        }
+        MongoCollection<Document> migrations = database.getCollection("migrations");
+        String mark = definition.collection() + ":no-position";
+        if (migrations.find(byId(mark)).first() == null) {
+            instances.updateMany(Filters.eq("position", 0L), new Document("$set", new Document("position", null)));
+            migrations.updateOne(byId(mark), new Document("$setOnInsert", new Document("at", Times.now())), new UpdateOptions().upsert(true));
+        }
+    }
+
+    /** Runs the timers and the outbox until {@link #stop}. */
+    public void start() {
+        wakeLock.lock();
+        try {
+            clock = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name(definition.id() + "-clock").daemon(true).factory());
+            clock.scheduleWithFixedDelay(this::sweep, 0, TICK_MS, TimeUnit.MILLISECONDS);
+        } finally {
+            wakeLock.unlock();
+        }
+    }
+
+    // The time of the stop is over, and what still runs was interrupted.
+    private volatile boolean interrupted;
+
+    /** Starts nothing more; what runs may finish for {@link Subscription#STOP_DEADLINE_MS}. */
+    public void stop() {
+        attempts.end();
+        wakeLock.lock();
+        try {
+            if (clock != null) {
+                clock.shutdown();
+            }
+        } finally {
+            wakeLock.unlock();
+        }
+        work.shutdown();
+        try {
+            work.awaitTermination(Subscription.STOP_DEADLINE_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException now) {
+            Thread.currentThread().interrupt();
+        }
+        interrupted = true;
+        work.shutdownNow();
+        if (clock != null) {
+            clock.shutdownNow();
+        }
+    }
+}

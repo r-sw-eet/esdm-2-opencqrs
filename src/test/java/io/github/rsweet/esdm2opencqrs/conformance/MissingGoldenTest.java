@@ -24,7 +24,7 @@ class MissingGoldenTest {
                 .verdict(conformance, app, "opencqrs", OBSERVED);
     }
 
-    /** Catches a run that reports success for an app nobody compared: without a golden file it passed. */
+    // blueprint-test: C4-7.missing-golden-file-fails
     @Test
     void anAppWithoutAGoldenFileFails() throws IOException {
         assertThat(verdict("no-golden-yet")).isPositive();
@@ -34,7 +34,6 @@ class MissingGoldenTest {
                 .exists();
     }
 
-    /** Catches a verdict that fails every app, golden file or not. */
     @Test
     void anAppThatMatchesItsGoldenFilePasses() throws IOException {
         Files.createDirectories(conformance.resolve("golden"));

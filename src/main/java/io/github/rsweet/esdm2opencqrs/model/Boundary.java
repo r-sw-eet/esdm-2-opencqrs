@@ -12,7 +12,7 @@ public record Boundary(
         List<Query.NamedRule> invariants) {
 
     /** One {@code identifiedBy} entry. */
-    public record Key(String name, String source, String field) {}
+    public record Key(String name, String source, String field, String value, String generator) {}
 
     /** One {@code consults} entry: an event and the selector that ties it to an instance. */
     public record Consult(String boundedContext, String aggregate, String event, String criteria) {}

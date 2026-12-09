@@ -1,8 +1,9 @@
 package {{pkg}}.support;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -31,16 +32,8 @@ public final class Failure {
 
     private static final Logger log = LoggerFactory.getLogger(Failure.class);
 
-    // A lost race or a store that is briefly out of reach, found by class name so every store target shares it.
-    private static final Pattern TRANSIENT = Pattern.compile(
-            "Concurrency(Conflict)?Exception|TransportException|ConnectException|NoRouteToHostException"
-                    + "|UnknownHostException|SocketException|SocketTimeoutException|HttpConnectTimeoutException"
-                    + "|HttpTimeoutException|ClosedChannelException|EOFException|HttpServerException"
-                    + "|Mongo(Socket\\w*|Timeout|NotPrimary|NodeIsRecovering|ServerUnavailable|ConnectionPoolCleared)Exception"
-                    + "|DataAccessResourceFailureException|CannotGetJdbcConnectionException|SQLTransientConnectionException");
-
-    // The types the HTTP error mapping answers 4xx for, by name: a reaction is refused by what refuses a caller.
-    private static final Set<String> REFUSALS = Set.of({{refusals}});
+    /** How many links of a cause chain are read. */
+    private static final int CAUSE_DEPTH = 32;
 
     /** A failure that knows its own kind, such as an outbound call that did or did not reach its system. */
     public interface SelfClassified {
@@ -63,124 +56,172 @@ public final class Failure {
         }
     }
 
+    /**
+     * The pauses between the attempts of one feed or engine. Once it is over nothing is tried again: a pause ends at
+     * once, while an attempt that runs is never interrupted by it.
+     */
+    public static final class Attempts {
+        private final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock();
+        private final Set<Thread> pausing = new java.util.HashSet<>();
+        private boolean over;
+
+        public boolean over() {
+            lock.lock();
+            try {
+                return over;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        public void end() {
+            lock.lock();
+            try {
+                over = true;
+                pausing.forEach(Thread::interrupt);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /** Waits before the next attempt, or leaves with {@link Stopped} when there is none. */
+        public void pause(long millis) throws InterruptedException {
+            lock.lock();
+            try {
+                if (over) {
+                    throw new Stopped("nothing is tried again");
+                }
+                pausing.add(Thread.currentThread());
+            } finally {
+                lock.unlock();
+            }
+            InterruptedException woken = null;
+            try {
+                pause.sleep(millis);
+            } catch (InterruptedException e) {
+                woken = e;
+            }
+            lock.lock();
+            try {
+                pausing.remove(Thread.currentThread());
+                if (over) {
+                    // The interrupt was for the pause, and what this thread still has to store must not meet it.
+                    Thread.interrupted();
+                    throw new Stopped("nothing is tried again");
+                }
+            } finally {
+                lock.unlock();
+            }
+            if (woken != null) {
+                throw woken;
+            }
+        }
+    }
+
     private Failure() {}
 
-    /** The store's own answer decides first, then the cause chain's types; anything unknown counts. */
+    /** The first link of the cause chain that says what failed decides; anything unknown counts. */
     public static Kind classify(Throwable failure) {
         if (unreadable(failure)) {
             return Kind.FATAL;
         }
-        Kind said = Store.classify(failure);
-        if (said != null) {
-            return said;
-        }
-        for (Throwable cause = failure; cause != null; cause = next(cause)) {
-            if (cause instanceof SelfClassified known) {
-                return known.kind();
+        for (Throwable cause : causes(failure)) {
+            Kind kind = kindOf(cause);
+            if (kind != null) {
+                return kind;
             }
         }
-        for (Throwable cause = failure; cause != null; cause = next(cause)) {
-            if (TRANSIENT.matcher(cause.getClass().getSimpleName()).matches()) {
-                return Kind.TRANSIENT;
-            }
+        return Kind.FATAL;
+    }
+
+    private static Kind kindOf(Throwable cause) {
+        if (cause instanceof SelfClassified known) {
+            return known.kind();
         }
-        for (Throwable cause = failure; cause != null; cause = next(cause)) {
-            for (Class<?> type = cause.getClass(); type != null; type = type.getSuperclass()) {
-                if (REFUSALS.contains(type.getSimpleName())) {
-                    return Kind.REFUSAL;
-                }
-            }
+        Kind store = Store.classify(cause);
+        if (store != null) {
+            return store;
         }
-        return MalformedSubject.refused(failure) ? Kind.REFUSAL : Kind.FATAL;
+        if (cause instanceof Write.ConcurrencyConflictException || stop(cause)) {
+            return Kind.TRANSIENT;
+        }
+        // A taken subject stays taken: the create is refused for good.
+        if (cause instanceof DomainRuleException || cause instanceof com.opencqrs.framework.command.CommandSubjectAlreadyExistsException) {
+            return Kind.REFUSAL;
+        }
+        if (cause instanceof com.mongodb.MongoException mongo) {
+            return readStoreRefused(mongo) || !unreachable(mongo) ? Kind.FATAL : Kind.TRANSIENT;
+        }
+        if (cause instanceof java.io.IOException) {
+            return transportRefused(cause) ? Kind.FATAL : Kind.TRANSIENT;
+        }
+        return null;
+    }
+
+    /** Malformed HTTP, or TLS that refused to start; a peer that closes an established TLS connection is a close. */
+    public static boolean transportRefused(Throwable failure) {
+        return causes(failure).stream().anyMatch(cause -> cause instanceof java.net.ProtocolException
+                || cause instanceof javax.net.ssl.SSLHandshakeException || cause instanceof javax.net.ssl.SSLPeerUnverifiedException
+                || cause instanceof javax.net.ssl.SSLProtocolException || cause instanceof javax.net.ssl.SSLKeyException
+                || cause instanceof java.security.cert.CertificateException);
     }
 
     /** A configuration error (credentials, a missing database or table, an unknown host at boot): never transient. */
     public static boolean misconfigured(Throwable failure) {
-        for (Throwable cause = failure; cause != null; cause = next(cause)) {
-            if (cause instanceof Worker.Misconfigured) {
-                return true;
-            }
-        }
-        return Store.misconfigured(failure) || unresolvedHost(failure) || readStoreRefused(failure);
+        return causes(failure).stream().anyMatch(cause -> cause instanceof Worker.Misconfigured || Store.misconfigured(cause)
+                || unresolvedHost(cause) || (cause instanceof com.mongodb.MongoException mongo && readStoreRefused(mongo)));
     }
 
-    // The rules of the domain refused the command: illegal transition, guard, boundary invariant.
-    private static final Set<String> DOMAIN_REFUSALS =
-            Set.of("DomainRuleException", "IllegalTransitionException", "GuardViolationException", "BoundaryViolationException");
-
-    /**
-     * A reaction's command the domain refused: final after one send. A refusal of the command itself (its id,
-     * its payload, the store's schema) is not one; it counts towards the halt like any failure.
-     */
-    public static boolean domainRefusal(Throwable failure) {
-        for (Throwable cause = failure; cause != null; cause = next(cause)) {
-            for (Class<?> type = cause.getClass(); type != null; type = type.getSuperclass()) {
-                if (DOMAIN_REFUSALS.contains(type.getSimpleName())) {
-                    return true;
-                }
-            }
-        }
-        // No aggregate lives under a subject the store refuses: the same answer as an unknown id, as over HTTP.
-        return MalformedSubject.refused(failure);
-    }
-
-    // Index options that clash with an existing index, bad credentials, a missing grant: no retry gets past them.
+    // Bad credentials, a missing grant, and an index of the same name or keys but another definition.
     private static final Set<Integer> READ_STORE_REFUSALS = Set.of(13, 18, 68, 85, 86);
 
-    /** The read store refused this app's setup: credentials, a grant, or an index it cannot create. */
-    public static boolean readStoreRefused(Throwable failure) {
-        for (Throwable cause = failure; cause != null; cause = next(cause)) {
-            if (cause instanceof com.mongodb.MongoSecurityException) {
-                return true;
-            }
-            if (cause instanceof com.mongodb.MongoServerException server && READ_STORE_REFUSALS.contains(server.getCode())) {
-                return true;
-            }
-        }
-        return false;
+    private static boolean readStoreRefused(com.mongodb.MongoException failure) {
+        return failure instanceof com.mongodb.MongoSecurityException || READ_STORE_REFUSALS.contains(failure.getCode());
+    }
+
+    // A server that is going down, not yet up or no primary any more, and the labels the driver retries on.
+    private static final Set<Integer> READ_STORE_RETRIES = Set.of(6, 7, 89, 91, 189, 9001, 10107, 11600, 11602, 13435, 13436);
+    private static final List<String> RETRY_LABELS = List.of("RetryableWriteError", "TransientTransactionError", "ResetPool");
+
+    private static boolean unreachable(com.mongodb.MongoException failure) {
+        return failure instanceof com.mongodb.MongoSocketException || failure instanceof com.mongodb.MongoTimeoutException
+                || failure instanceof com.mongodb.MongoNotPrimaryException || failure instanceof com.mongodb.MongoNodeIsRecoveringException
+                || failure instanceof com.mongodb.MongoServerUnavailableException || failure instanceof com.mongodb.MongoInterruptedException
+                || failure instanceof com.mongodb.MongoConnectionPoolClearedException || READ_STORE_RETRIES.contains(failure.getCode())
+                || RETRY_LABELS.stream().anyMatch(failure::hasErrorLabel);
     }
 
     /**
      * A store host that does not resolve, however the driver wraps it: at boot "not found" and "temporary
      * failure" (EAI_AGAIN inside a compose network) both mean a wrong name. Some drivers keep only the text.
      */
-    public static boolean unresolvedHost(Throwable failure) {
-        for (Throwable cause = failure; cause != null; cause = next(cause)) {
-            if (cause instanceof java.net.UnknownHostException || cause instanceof java.nio.channels.UnresolvedAddressException) {
-                return true;
-            }
-            String text = String.valueOf(cause.getMessage());
-            if (text.contains("UnknownHostException") || text.contains("Temporary failure in name resolution")
-                    || text.contains("Name or service not known")) {
-                return true;
-            }
-        }
-        return false;
+    private static boolean unresolvedHost(Throwable cause) {
+        String text = String.valueOf(cause.getMessage());
+        return cause instanceof java.net.UnknownHostException || cause instanceof java.nio.channels.UnresolvedAddressException
+                || text.contains("UnknownHostException") || text.contains("Temporary failure in name resolution")
+                || text.contains("Name or service not known");
     }
 
     /** The pause before attempt {@code attempt + 1}: 500 ms doubling, capped at 30 s. */
-    public static long delay(int attempt) {
+    public static long delay(long attempt) {
         return Math.min(MAX_DELAY_MS, INITIAL_DELAY_MS << Math.min(Math.max(attempt, 1) - 1, 16));
     }
 
-    static Throwable next(Throwable cause) {
-        try {
-            Throwable deeper = cause.getCause();
-            return deeper == cause ? null : deeper;
-        } catch (Throwable unreadable) {
-            return null;
+    /** The failure and its causes, outermost first, at most {@value #CAUSE_DEPTH} of them. */
+    static List<Throwable> causes(Throwable failure) {
+        List<Throwable> chain = new ArrayList<>();
+        for (Throwable cause = failure; cause != null && chain.size() < CAUSE_DEPTH; cause = cause.getCause()) {
+            chain.add(cause);
         }
+        return chain;
     }
 
     /** A thrown value whose text, kind or cause throws when read; reading it again must not escape the count. */
     public static boolean unreadable(Throwable failure) {
         try {
-            int depth = 0;
-            for (Throwable cause = failure; cause != null && depth++ < 32; ) {
+            for (Throwable cause : causes(failure)) {
                 String.valueOf(cause.getMessage());
                 String.valueOf(cause.toString());
-                Throwable deeper = cause.getCause();
-                cause = deeper == cause ? null : deeper;
             }
             return false;
         } catch (Throwable inspection) {
@@ -199,180 +240,121 @@ public final class Failure {
         throw (E) failure;
     }
 
-    /**
-     * The failure is, or the thread carries, an interrupt or a stop. Only the caller knows whether that is its own
-     * shutdown; anything else is a stray interrupt and transient (a subscription retries the event).
-     */
+    /** An interrupt or a stop: never counted; the caller knows whether it is its own shutdown. */
     static boolean interrupted(Throwable failure) {
-        return interruptedCause(failure) || Thread.currentThread().isInterrupted();
+        return Thread.currentThread().isInterrupted() || (!unreadable(failure) && causes(failure).stream().anyMatch(Failure::stop));
     }
 
-    /** An interrupt or a stop somewhere in the chain: never counted; the lane decides whether it is the shutdown. */
-    public static boolean interruptedCause(Throwable failure) {
-        for (Throwable cause = failure; cause != null; cause = next(cause)) {
-            if (cause instanceof InterruptedException || cause instanceof Stopped
-                    || cause.getClass().getSimpleName().equals("ClientInterruptedException")) {
-                return true;
-            }
-        }
-        return false;
+    private static boolean stop(Throwable cause) {
+        return cause instanceof InterruptedException || cause instanceof Stopped || cause instanceof java.io.InterruptedIOException
+                && !(cause instanceof java.net.SocketTimeoutException) || cause instanceof com.mongodb.MongoInterruptedException
+                || cause instanceof com.opencqrs.esdb.client.ClientException.InterruptedException;
     }
 
-    /** The failure and, when a deeper cause exists, that cause too: a refused append must not read as a lost race. */
+    /** The whole chain, so a wrapper never hides whether a lost race or a broken command stopped the feed. */
     public static String describe(Throwable failure) {
         if (unreadable(failure)) {
             return UNREADABLE_ERROR;
         }
-        Throwable root = failure;
-        for (Throwable cause = next(failure); cause != null; cause = next(cause)) {
-            root = cause;
-        }
-        String outer = failure.getClass().getSimpleName() + ": " + failure.getMessage();
-        return root == failure ? outer : outer + " <- " + root.getClass().getSimpleName() + ": " + root.getMessage();
+        return causes(failure).stream()
+                .map(cause -> cause.getClass().getSimpleName()
+                        + (cause instanceof java.sql.SQLException sql && sql.getSQLState() != null ? " " + sql.getSQLState() : "")
+                        + ": " + cause.getMessage())
+                .collect(java.util.stream.Collectors.joining("; caused by "));
     }
 
-    /** The outcome of one event's handling. */
-    public enum Outcome {
+    /** What a step gave, or how it ended without: {@code HALTED}, or {@code PASSED} by another worker meanwhile. */
+    public enum End {
         DONE,
-        HALTED
+        HALTED,
+        PASSED
     }
 
-    /** The value a step produced, or null once the subscription halted on it. */
-    public record Result<T>(Outcome outcome, T value) {}
-
-    /** Runs one event's handling under the rule; DONE once it passed, HALTED once the subscription halted on it. */
-    public static Outcome handleOrHalt(Registry registry, String id, Registry.EventRef event, Runnable step)
-            throws InterruptedException {
-        Outcome outcome = run(registry, id, event, () -> {
-            step.run();
-            return Boolean.TRUE;
-        }).outcome();
-        if (outcome == Outcome.DONE) {
-            done(registry, id, event);
-        }
-        return outcome;
-    }
+    /** {@code troubled}: the event failed before, so its status is still to be cleared. */
+    public record Outcome<T>(End end, T value, boolean troubled) {}
 
     /**
-     * The same rule for an earlier step that yields a value (decoding an event, finding its lane key). Its
-     * success clears nothing: only the event being done does, or a crash loop past this step never halts.
+     * Runs a step until it passes: a transient failure never counts, any other counts before the pause, the third halts.
+     * Only the event being done clears the count, or a crash loop behind this step would never halt.
      */
-    public static <T> Result<T> valueOrHalt(Registry registry, String id, Registry.EventRef event, Supplier<T> step)
+    public static <T> Outcome<T> valueOrHalt(Registry registry, String id, Registry.EventRef event, Attempts attempts, Supplier<T> step)
             throws InterruptedException {
-        return run(registry, id, event, step);
-    }
-
-    /** The event is done: its stored count, if any, is cleared. */
-    public static void done(Registry registry, String id, Registry.EventRef event) {
-        passed(registry, id, event);
-    }
-
-    // Each real failure is counted in the store before the pause, so a restart goes on counting.
-    private static <T> Result<T> run(Registry registry, String id, Registry.EventRef event, Supplier<T> step)
-            throws InterruptedException {
-        int transients = 0;
-        while (true) {
+        int failures = registry.failuresOf(id, event);
+        for (int tries = 1; ; tries++) {
             try {
-                return new Result<>(Outcome.DONE, step.get());
+                T value = step.get();
+                return new Outcome<>(End.DONE, value, tries > 1 || failures > 0);
             } catch (Throwable failure) {
                 // Any throwable counts, a sneaky checked one too; an interrupt goes to the caller, who knows if it stops.
                 if (interrupted(failure)) {
                     throw failure;
                 }
-                long delay;
-                Integer attempts = classify(failure) == Kind.TRANSIENT ? null : counted(registry, id, event, failure);
-                if (attempts == null) {
-                    transients++;
-                    delay = delay(transients);
-                    registry.retrying(id, event, describe(failure));
-                    log.warn("subscription {} retries event {} in {} ms (transient): {}", id, event.id(), delay,
-                            describe(failure));
-                } else if (attempts >= DETERMINISTIC_ATTEMPTS) {
-                    registry.halt(id, event, describe(failure), attempts);
-                    log.error("CRITICAL: subscription {} halted at event {} ({}) after {} attempts; repair it with"
-                            + " ops retry or ops skip", id, event.id(), event.type(), attempts, loggable(failure));
-                    return new Result<>(Outcome.HALTED, null);
+                long delay = delay(tries);
+                if (classify(failure) == Kind.TRANSIENT) {
+                    registry.retrying(id, event, describe(failure), failures);
+                    log.warn("subscription {} retries event {} in {} ms (transient): {}", id, event.id(), delay, describe(failure));
+                } else if (++failures >= DETERMINISTIC_ATTEMPTS) {
+                    if (!registry.halt(id, event, describe(failure), failures)) {
+                        return new Outcome<>(End.PASSED, null, true);
+                    }
+                    log.error("CRITICAL: subscription {} halted at event {} ({}) after {} attempts; ops retry {} tries it again,"
+                            + " ops skip {} {} passes over it", id, event.id(), event.type(), failures, id, id, event.id(), loggable(failure));
+                    return new Outcome<>(End.HALTED, null, true);
                 } else {
-                    delay = delay(attempts);
-                    log.warn("subscription {} retries event {} in {} ms (failure {}/{}): {}", id, event.id(), delay,
-                            attempts, DETERMINISTIC_ATTEMPTS, describe(failure));
+                    registry.failed(id, event, describe(failure), failures);
+                    log.warn("subscription {} retries event {} in {} ms (failure {}/{}): {}", id, event.id(), delay, failures,
+                            DETERMINISTIC_ATTEMPTS, describe(failure));
                 }
-                pause.sleep(delay);
+                attempts.pause(delay);
             }
         }
     }
 
-    private static void passed(Registry registry, String id, Registry.EventRef event) {
-        try {
+    /** The last step of an event: true once it passed and its status is cleared, false once the subscription halted. */
+    public static boolean handleOrHalt(Registry registry, String id, Registry.EventRef event, Attempts attempts, boolean troubled,
+            Runnable step) throws InterruptedException {
+        Outcome<Boolean> outcome = valueOrHalt(registry, id, event, attempts, () -> {
+            step.run();
+            return Boolean.TRUE;
+        });
+        if (outcome.end() == End.HALTED) {
+            return false;
+        }
+        if (troubled || outcome.troubled() || registry.isTroubled(id, event)) {
             registry.passed(id, event);
-        } catch (RuntimeException unavailable) {
-            log.warn("subscription {} could not clear the count of event {}: {}", id, event.id(), describe(unavailable));
         }
+        return true;
     }
 
-    // The new count, or null when the failure itself was transient. A real refusal is durable, so
-    // its count write waits out a status-store outage instead of being taken for a transient:
-    // a refusal that happened must be counted, or the store sees more real attempts than the halt does.
-    private static Integer counted(Registry registry, String id, Registry.EventRef event, Throwable failure) {
-        int outages = 0;
-        while (true) {
-            try {
-                return registry.failed(id, event, describe(failure));
-            } catch (RuntimeException unavailable) {
-                if (classify(unavailable) != Kind.TRANSIENT) {
-                    throw unavailable;
-                }
-                outages++;
-                try {
-                    pause.sleep(delay(outages));
-                } catch (InterruptedException stopped) {
-                    Thread.currentThread().interrupt();
-                    throw unavailable;
-                }
-            }
-        }
+    /** The reference a failed read is shown under: the cursor it reads after. */
+    public static Registry.EventRef readAfter(Long cursor) {
+        return new Registry.EventRef(cursor == null ? "start" : String.valueOf(cursor), Registry.READ_AFTER);
     }
 
     /**
      * A failure of the feed read itself, with no event known: the same rule, counted against the cursor it
      * reads after. Returns the pause before the next read, or -1 once the subscription halted.
      */
-    /** A read failure that only says the store was out of reach or ended the stream: shown, never counted. */
-    public static boolean outage(Throwable failure) {
-        // A read interrupted while the pass goes on was not the shutdown, which never reaches the count.
-        return classify(failure) == Kind.TRANSIENT || closedByStore(failure) || interruptedCause(failure);
-    }
-
-    public static long readOrHalt(Registry registry, String id, Registry.EventRef cursor, Throwable failure, int transients) {
-        if (outage(failure)) {
-            registry.retrying(id, cursor, describe(failure));
-            long delay = delay(transients);
-            log.warn("subscription {} reads again after {} in {} ms (transient): {}", id, cursor.id(), delay, describe(failure));
+    public static long readOrHalt(Registry registry, String id, Long cursor, Throwable failure, int tries) {
+        Registry.EventRef event = readAfter(cursor);
+        long delay = delay(tries);
+        int failures = registry.failuresOf(id, event);
+        // A read interrupted while the subscription goes on was not the shutdown.
+        if (classify(failure) == Kind.TRANSIENT) {
+            registry.retrying(id, event, describe(failure), failures);
+            log.warn("subscription {} reads again after {} in {} ms (transient): {}", id, event.id(), delay, describe(failure));
             return delay;
         }
-        Integer attempts = counted(registry, id, cursor, failure);
-        if (attempts == null) {
-            return delay(transients);
-        }
-        if (attempts >= DETERMINISTIC_ATTEMPTS) {
-            registry.halt(id, cursor, describe(failure), attempts);
-            log.error("CRITICAL: subscription {} halted reading after {} after {} attempts; repair it with ops retry",
-                    id, cursor.id(), attempts, loggable(failure));
+        failures++;
+        if (failures >= DETERMINISTIC_ATTEMPTS) {
+            registry.halt(id, event, describe(failure), failures);
+            log.error("CRITICAL: subscription {} halted reading after {} after {} attempts; ops retry {} tries it again",
+                    id, event.id(), failures, id, loggable(failure));
             return -1;
         }
-        long delay = delay(attempts);
-        log.warn("subscription {} reads again after {} in {} ms (failure {}/{}): {}", id, cursor.id(), delay, attempts,
+        registry.failed(id, event, describe(failure), failures);
+        log.warn("subscription {} reads again after {} in {} ms (failure {}/{}): {}", id, event.id(), delay, failures,
                 DETERMINISTIC_ATTEMPTS, describe(failure));
         return delay;
-    }
-
-    // A store that ends the stream (shutting down, restarting, a clean end) is reconnected to, never counted.
-    private static boolean closedByStore(Throwable failure) {
-        for (Throwable cause = failure; cause != null; cause = next(cause)) {
-            if (cause instanceof Store.Closed) {
-                return true;
-            }
-        }
-        return false;
     }
 }

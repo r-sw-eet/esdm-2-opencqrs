@@ -1,0 +1,424 @@
+package {{pkg}}.support;
+
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import java.util.*;
+import java.util.concurrent.*;
+import org.bson.Document;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.context.ConfigurableApplicationContext;
+
+/** What a test driver inside a generated app has in scope; every connection it opens is closed after the driver. */
+public final class Kit {
+
+    public static Map<String, String> env;
+    private static final Deque<AutoCloseable> OPEN = new ConcurrentLinkedDeque<>();
+    private static ConfigurableApplicationContext context;
+    public static final tools.jackson.databind.json.JsonMapper JSON = tools.jackson.databind.json.JsonMapper.builder().build();
+
+    private Kit() {}
+
+    public static void open(Map<String, String> given) {
+        env = given;
+        driver();
+    }
+
+    public static String ask(Class<?> driver, Map<String, Object> input) throws Throwable {
+        try {
+            return JSON.writeValueAsString(driver.getMethod("ask", Map.class).invoke(null, input));
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
+
+    public static void close() {
+        for (AutoCloseable open : OPEN) {
+            try {
+                open.close();
+            } catch (Exception ignored) {
+                // closing is best effort
+            }
+        }
+        // Process-wide, and its classes are gone with the loader of this driver.
+        java.util.logging.Logger root = java.util.logging.Logger.getLogger("");
+        for (java.util.logging.Handler handler : root.getHandlers()) {
+            if (handler.getClass().getClassLoader() == Kit.class.getClassLoader()) {
+                root.removeHandler(handler);
+            }
+        }
+    }
+
+    public static <T extends AutoCloseable> T closing(T open) {
+        OPEN.push(open);
+        return open;
+    }
+
+    /** The app's own beans on the stores of the test: no feed runs and no port is open. */
+    public static ConfigurableApplicationContext beans() {
+        if (context == null) {
+            context = closing(start(false));
+        }
+        return context;
+    }
+
+    /** The same beans with the HTTP side open on a free port. */
+    public static void web() {
+        // One factory per process, and the first driver's loader would keep it.
+        org.apache.catalina.webresources.TomcatURLStreamHandlerFactory.disable();
+        context = closing(start(true));
+    }
+
+    /** Starts no feed, and the web server only when it is asked for. */
+    private static final class OnlyWebServer extends org.springframework.context.support.DefaultLifecycleProcessor {
+        private final boolean serves;
+        private final List<org.springframework.context.Lifecycle> servers = new java.util.ArrayList<>();
+
+        OnlyWebServer(boolean serves) {
+            this.serves = serves;
+        }
+
+        @Override
+        public void onRefresh() {
+            if (serves) {
+                getLifecycleBeans().values().stream().filter(bean -> bean.getClass().getSimpleName().startsWith("WebServer")).forEach(servers::add);
+                servers.forEach(org.springframework.context.Lifecycle::start);
+            }
+        }
+
+        @Override
+        public void onClose() {
+            servers.forEach(org.springframework.context.Lifecycle::stop);
+        }
+    }
+
+    private static ConfigurableApplicationContext start(boolean serves) {
+        SpringApplication application = new SpringApplication({{pkg}}.Application.class);
+        application.setWebApplicationType(serves ? WebApplicationType.SERVLET : WebApplicationType.NONE);
+        Map<String, Object> properties = new HashMap<>(env);
+        properties.put("HTTP_PORT", "0");
+        application.setDefaultProperties(properties);
+        application.setRegisterShutdownHook(false);
+        application.setBannerMode(org.springframework.boot.Banner.Mode.OFF);
+        application.addInitializers(starting -> {
+            OnlyWebServer lifecycle = new OnlyWebServer(serves);
+            lifecycle.setBeanFactory(starting.getBeanFactory());
+            starting.getBeanFactory().registerSingleton("lifecycleProcessor", lifecycle);
+        });
+        ConfigurableApplicationContext running = application.run();
+        // The beats of a worker that does not run would go on after the driver.
+        running.getBean(Worker.class).silence();
+        return running;
+    }
+
+    /** One answer of the open HTTP side. */
+    public record Answered(int status, Map<String, Object> body, java.net.http.HttpHeaders headers) {
+        public Object code() {
+            return body.get("details") instanceof Map<?, ?> details ? details.get("errorCode") : null;
+        }
+    }
+
+    private static final java.net.http.HttpClient HTTP = java.net.http.HttpClient.newHttpClient();
+
+    public static Answered http(String method, String path, Object body, String... headers) throws Exception {
+        java.net.http.HttpRequest.Builder request = java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:"
+                        + context.getEnvironment().getProperty("local.server.port") + path))
+                .method(method, body == null ? java.net.http.HttpRequest.BodyPublishers.noBody()
+                        : body instanceof byte[] bytes ? java.net.http.HttpRequest.BodyPublishers.ofByteArray(bytes)
+                        // Without a Content-Length.
+                        : body instanceof java.io.InputStream stream ? java.net.http.HttpRequest.BodyPublishers.ofInputStream(() -> stream)
+                        : java.net.http.HttpRequest.BodyPublishers.ofString(body instanceof String text ? text : JSON.writeValueAsString(body)))
+                .header("Content-Type", "application/json");
+        for (int i = 0; i < headers.length; i += 2) {
+            request.setHeader(headers[i], headers[i + 1]);
+        }
+        java.net.http.HttpResponse<String> answer = HTTP.send(request.build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+        Object read = answer.body().isEmpty() ? Map.of() : JSON.readValue(answer.body(), Object.class);
+        return new Answered(answer.statusCode(), read instanceof Map<?, ?> object ? (Map<String, Object>) object : map("list", read), answer.headers());
+    }
+
+    public static Answered get(String path, String... headers) throws Exception {
+        return http("GET", path, null, headers);
+    }
+
+    public static Answered post(String path, Object body, String... headers) throws Exception {
+        return http("POST", path, body, headers);
+    }
+
+    /** Stores the start positions as the worker does before its feeds run. */
+    public static void positions() throws Exception {
+        var method = Worker.class.getDeclaredMethod("startPositions");
+        method.setAccessible(true);
+        method.invoke(bean(Worker.class));
+    }
+
+    public static <T> T bean(Class<T> type) {
+        return beans().getBean(type);
+    }
+
+    public static MongoDatabase database() {
+        return bean(org.springframework.data.mongodb.core.MongoTemplate.class).getDb();
+    }
+
+    /** The log lines of a class, or of the whole app for null, from now on. */
+    public static List<String> logged(Class<?> source) {
+        List<String> lines = new CopyOnWriteArrayList<>();
+        var appender = new ch.qos.logback.core.AppenderBase<ch.qos.logback.classic.spi.ILoggingEvent>() {
+            @Override
+            protected void append(ch.qos.logback.classic.spi.ILoggingEvent event) {
+                lines.add(event.getLevel() + " " + event.getFormattedMessage()
+                        + (event.getThrowableProxy() == null ? "" : " " + event.getThrowableProxy().getMessage()));
+            }
+        };
+        appender.start();
+        ((ch.qos.logback.classic.Logger) (source == null ? org.slf4j.LoggerFactory.getLogger("ROOT") : org.slf4j.LoggerFactory.getLogger(source))).addAppender(appender);
+        return lines;
+    }
+
+    /** The read commands that were answered, and the ids of the documents they returned. */
+    public static final java.util.concurrent.atomic.AtomicInteger READS = new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.Set<String> LOADED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** When each command of {@link #store0} began and ended. */
+    public static final List<long[]> TIMES = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** The longest chain of commands of which each began after the one before had ended. */
+    public static int steps() {
+        List<long[]> byEnd = TIMES.stream().sorted(java.util.Comparator.comparingLong(one -> one[1])).toList();
+        int[] step = new int[byEnd.size()];
+        for (int i = 0; i < step.length; i++) {
+            step[i] = 1;
+            for (int j = 0; j < i; j++) {
+                if (byEnd.get(j)[1] <= byEnd.get(i)[0]) {
+                    step[i] = Math.max(step[i], step[j] + 1);
+                }
+            }
+        }
+        return java.util.Arrays.stream(step).max().orElse(0);
+    }
+
+    /** Which of the documents that came back are noted in {@link #LOADED}. */
+    public static volatile java.util.function.Predicate<org.bson.BsonDocument> noted = document -> true;
+
+    private static void loaded(org.bson.BsonDocument document) {
+        // A row of a page comes back inside a document that also has the total.
+        if (document.get("items") instanceof org.bson.BsonDocument item) {
+            loaded(item);
+        } else if (noted.test(document)) {
+            LOADED.add(String.valueOf(document.get("_id")));
+        }
+    }
+
+    private static MongoDatabase plain;
+
+    /** The read store of the test without the app's beans; calls go through {@link #hook} when one is set. */
+    public static MongoDatabase store0() {
+        if (plain == null) {
+            plain = hooked(closing(com.mongodb.client.MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(env.get("MONGO_URL")))
+                    .addCommandListener(new com.mongodb.event.CommandListener() {
+                        private final Map<Integer, Long> begun = new java.util.concurrent.ConcurrentHashMap<>();
+
+                        @Override
+                        public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                            begun.put(event.getRequestId(), System.nanoTime());
+                        }
+
+                        @Override
+                        public void commandSucceeded(com.mongodb.event.CommandSucceededEvent event) {
+                            TIMES.add(new long[] {begun.remove(event.getRequestId()), System.nanoTime()});
+                            if (java.util.Set.of("find", "getMore", "aggregate", "count", "distinct").contains(event.getCommandName())) {
+                                READS.incrementAndGet();
+                                for (String batch : List.of("firstBatch", "nextBatch")) {
+                                    if (event.getResponse().get("cursor") instanceof org.bson.BsonDocument cursor && cursor.containsKey(batch)) {
+                                        cursor.getArray(batch).forEach(one -> loaded(one.asDocument()));
+                                    }
+                                }
+                            }
+                        }
+                    }).build())).getDatabase(env.get("MONGO_DB")), null);
+        }
+        return plain;
+    }
+
+    private static org.springframework.data.mongodb.core.MongoTemplate template;
+
+    /** The read store of the test as the app's own beans get it. */
+    public static org.springframework.data.mongodb.core.MongoTemplate template() {
+        if (template == null) {
+            template = new org.springframework.data.mongodb.core.MongoTemplate(new org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory(
+                    closing(com.mongodb.client.MongoClients.create(env.get("MONGO_URL"))), env.get("MONGO_DB")) {
+                @Override
+                public MongoDatabase getMongoDatabase() {
+                    return store0();
+                }
+            });
+        }
+        return template;
+    }
+
+    /** Sees every call on a collection before it runs; it may write something itself, or throw. */
+    public interface Hook {
+        void before(String collection, String method, Object[] arguments) throws Throwable;
+    }
+
+    public static volatile Hook hook;
+    private static final ThreadLocal<Boolean> INSIDE = ThreadLocal.withInitial(() -> false);
+
+    /** Runs {@code action} once, before the n-th call (from 1) that fits. */
+    public static void once(String collection, String method, int n, Callable<?> action) {
+        java.util.concurrent.atomic.AtomicInteger seen = new java.util.concurrent.atomic.AtomicInteger();
+        hook = (name, called, arguments) -> {
+            if (name.equals(collection) && called.equals(method) && seen.incrementAndGet() == n) {
+                action.call();
+            }
+        };
+    }
+
+    /** The same database, whose calls go through a hook of their own, or through {@link #hook}. */
+    public static MongoDatabase hooked(MongoDatabase database, Hook own) {
+        return (MongoDatabase) java.lang.reflect.Proxy.newProxyInstance(Kit.class.getClassLoader(), new Class<?>[] {MongoDatabase.class},
+                (self, method, arguments) -> {
+                    Object result = call(database, method, arguments);
+                    return result instanceof MongoCollection<?> collection ? hooked((String) arguments[0], collection, own) : result;
+                });
+    }
+
+    private static Object hooked(String name, MongoCollection<?> collection, Hook own) {
+        return java.lang.reflect.Proxy.newProxyInstance(Kit.class.getClassLoader(), new Class<?>[] {MongoCollection.class},
+                (self, method, arguments) -> {
+                    Hook first = own == null ? hook : own;
+                    if (first != null && !INSIDE.get()) {
+                        INSIDE.set(true);
+                        try {
+                            first.before(name, method.getName(), arguments);
+                        } finally {
+                            INSIDE.set(false);
+                        }
+                    }
+                    return call(collection, method, arguments);
+                });
+    }
+
+    private static Object call(Object target, java.lang.reflect.Method method, Object[] arguments) throws Throwable {
+        try {
+            return method.invoke(target, arguments);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
+
+    public static MongoCollection<Document> collection(String name) {
+        return database().getCollection(name);
+    }
+
+    public static Store store() {
+        return bean(Store.class);
+    }
+
+    public static Registry registry() {
+        return bean(Registry.class);
+    }
+
+    public static Cursor cursor() {
+        return bean(Cursor.class);
+    }
+
+    /** Appends one event in the family envelope and returns its position. */
+    public static long append(String subject, String type, Map<String, ?> payload, Map<String, ?> meta) {
+        return Long.parseLong(client().write(List.of(new com.opencqrs.esdb.client.EventCandidate("https://it", subject, type,
+                Map.of("payload", payload, Write.META, meta))), List.of()).getFirst().id());
+    }
+
+    public static long append(String subject, String type, Map<String, ?> payload) {
+        return append(subject, type, payload, Map.of("correlationid", "c"));
+    }
+
+    /** Runs a subscription on a thread of its own until the driver ends. */
+    public static Thread run(Subscription.Definition definition) {
+        Subscription subscription = new Subscription(definition, store(), registry(), cursor());
+        Thread thread = Thread.ofPlatform().daemon().name(definition.id()).start(() -> {
+            try {
+                subscription.run();
+            } catch (InterruptedException | Failure.Stopped stopped) {
+                // the driver ended
+            }
+        });
+        closing(() -> {
+            thread.interrupt();
+            thread.join(10_000);
+        });
+        return thread;
+    }
+
+    public static Subscription.Definition definition(Class<?> type) {
+        return (Subscription.Definition) bean(type);
+    }
+
+    public static boolean until(long millis, Callable<Boolean> reached) throws Exception {
+        long end = System.nanoTime() + millis * 1_000_000;
+        while (true) {
+            if (reached.call()) {
+                return true;
+            }
+            if (System.nanoTime() > end) {
+                return false;
+            }
+            Thread.sleep(10);
+        }
+    }
+
+    /** Throws what the plan says for each call in turn, the last entry for ever; null passes. */
+    public static Runnable fails(java.util.concurrent.atomic.AtomicInteger runs, java.util.function.Supplier<?>... plan) {
+        return () -> {
+            java.util.function.Supplier<?> next = plan[Math.min(runs.getAndIncrement(), plan.length - 1)];
+            if (next != null) {
+                throw Failure.rethrow((Throwable) next.get());
+            }
+        };
+    }
+
+    public static Throwable real() {
+        return new IllegalStateException("boom");
+    }
+
+    public static Throwable outage() {
+        return new com.mongodb.MongoSocketException("lost", new com.mongodb.ServerAddress());
+    }
+
+    public static Throwable unreadable() {
+        return new RuntimeException() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public String getMessage() {
+                throw new IllegalStateException("no text");
+            }
+        };
+    }
+
+    /** The same value with the fields of every object in order. */
+    public static List<?> sorted(List<?> values) {
+        return (List<?>) ordered(values);
+    }
+
+    private static Object ordered(Object value) {
+        if (value instanceof Map<?, ?> object) {
+            Map<String, Object> out = new java.util.TreeMap<>();
+            object.forEach((key, each) -> out.put((String) key, ordered(each)));
+            return out;
+        }
+        return value instanceof List<?> list ? list.stream().map(Kit::ordered).toList() : value;
+    }
+
+    public static Map<String, Object> map(Object... pairs) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        for (int i = 0; i < pairs.length; i += 2) {
+            map.put((String) pairs[i], pairs[i + 1]);
+        }
+        return map;
+    }
+
+{{stores}}
+}

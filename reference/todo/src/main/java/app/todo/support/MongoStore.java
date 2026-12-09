@@ -1,72 +1,47 @@
 package app.todo.support;
 
+import com.mongodb.MongoCommandException;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.Facet;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.Sorts;
-import com.mongodb.client.model.Updates;
+import com.mongodb.client.model.UnwindOptions;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.function.Function;
-import java.util.function.Supplier;
 import org.bson.BsonValue;
 import org.bson.Document;
 import org.bson.conversions.Bson;
-import org.bson.types.ObjectId;
 
 /** A read model's MongoDB collection as the {@link QueryEngine} reads it: only the rows that can match leave the store. */
 public final class MongoStore implements QueryEngine.Store {
 
-    /** Where a row keeps the sort copies of its sorted columns, and the version of the set it was written with. */
-    public static final String SORT = "_sort";
-    static final String SORT_VERSION = "_v";
-
     private static final Document NO_WORDS =
-            new Document(QueryEngine.WORDS, 0).append(QueryEngine.SECOND, 0).append(SORT, 0);
+            new Document(QueryEngine.WORDS, 0).append(QueryEngine.SECOND, 0).append(ReadModel.SORT, 0);
+
+    /** What the store answers when the items of a facet are more than its 100 MB. */
+    private static final int FACET_TOO_LARGE = 4_031_700;
+    private static final int LARGE_PAGE_ATTEMPTS = 3;
 
     private final MongoCollection<Document> collection;
-    private final Map<String, String> storedNames;
-    private final Function<Document, Map<String, Object>> decode;
-    private final Map<String, QueryEngine.Kind> sorted;
-    private final Supplier<Set<String>> vocabulary;
-    private final Set<String> indexedOrders = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final ReadModel model;
+    private final Vocabulary vocabulary;
 
-    /** {@code storedNames} maps a column to its document field where they differ (the key is {@code _id}). */
-    public MongoStore(
-            MongoCollection<Document> collection, Map<String, String> storedNames, Function<Document, Map<String, Object>> decode) {
-        this(collection, storedNames, decode, Map.of());
-    }
-
-    /** {@code sorted}: the columns every row keeps a sort copy of, with the order they sort in. */
-    public MongoStore(
-            MongoCollection<Document> collection,
-            Map<String, String> storedNames,
-            Function<Document, Map<String, Object>> decode,
-            Map<String, QueryEngine.Kind> sorted) {
-        this(collection, storedNames, decode, sorted, null);
-    }
-
-    /** {@code vocabulary}: the words a search index's rows hold, read instead of the words of every row. */
-    public MongoStore(
-            MongoCollection<Document> collection,
-            Map<String, String> storedNames,
-            Function<Document, Map<String, Object>> decode,
-            Map<String, QueryEngine.Kind> sorted,
-            Supplier<Set<String>> vocabulary) {
-        this.collection = collection;
-        this.storedNames = storedNames;
-        this.decode = decode;
-        this.sorted = sorted;
-        this.vocabulary = vocabulary;
+    public MongoStore(MongoDatabase database, ReadModel model) {
+        this.collection = database.getCollection(model.collection());
+        this.model = model;
+        this.vocabulary = model.vocabulary() ? Vocabulary.of(database, model) : null;
     }
 
     @Override
     public Set<String> vocabulary() {
-        return vocabulary == null ? null : vocabulary.get();
+        return vocabulary == null ? null : vocabulary.words();
     }
 
     @Override
@@ -77,73 +52,84 @@ public final class MongoStore implements QueryEngine.Store {
     @Override
     public QueryEngine.Page page(List<List<QueryEngine.Term>> filter, List<QueryEngine.SortKey> order, long from, long size) {
         List<Bson> keys = new ArrayList<>();
-        Document index = new Document();
         for (QueryEngine.SortKey key : order) {
-            if (sorted.get(key.field()) != key.kind()) {
+            if (model.sorted().get(key.field()) != key.kind()) {
                 return null;
             }
-            String field = SORT + "." + key.field();
+            String field = ReadModel.SORT + "." + key.field();
             keys.add(key.descending() ? Sorts.descending(field) : Sorts.ascending(field));
-            index.append(field, key.descending() ? -1 : 1);
         }
-        if (indexedOrders.add(index.toJson())) {
-            collection.createIndex(index);
-        }
-        // Rows and total from one aggregate: a row projected meanwhile is in both or in neither.
-        List<Bson> items = new ArrayList<>();
-        if (from > 0) {
-            items.add(new Document("$skip", from));
-        }
-        items.add(new Document("$limit", Math.max(1, size)));
-        items.add(new Document("$project", NO_WORDS));
-        List<Bson> pipeline = new ArrayList<>();
-        pipeline.add(Aggregates.match(filter(filter, storedNames)));
+        List<Bson> admitted = new ArrayList<>();
+        admitted.add(Aggregates.match(filter(filter)));
         if (!keys.isEmpty()) {
-            pipeline.add(Aggregates.sort(Sorts.orderBy(keys)));
+            admitted.add(Aggregates.sort(Sorts.orderBy(keys)));
         }
+        List<Bson> cut = new ArrayList<>();
+        if (from > 0) {
+            cut.add(new Document("$skip", from));
+        }
+        cut.add(new Document("$limit", Math.max(1, size)));
+        try {
+            return rows(counted(admitted, cut, NO_WORDS), size);
+        } catch (MongoCommandException failure) {
+            if (failure.getErrorCode() != FACET_TOO_LARGE) {
+                throw failure;
+            }
+            return largePage(admitted, cut, size);
+        }
+    }
+
+    private record Counted(List<Document> items, long total) {}
+
+    private QueryEngine.Page rows(Counted read, long size) {
+        return new QueryEngine.Page(size > 0 ? read.items().stream().map(model::row).toList() : List.of(), read.total());
+    }
+
+    // Rows and total from one aggregate: a row projected meanwhile is in both or in neither.
+    private Counted counted(List<Bson> admitted, List<Bson> cut, Document projection) {
+        List<Bson> items = new ArrayList<>(cut);
+        items.add(new Document("$project", projection));
+        List<Bson> pipeline = new ArrayList<>(admitted);
         pipeline.add(Aggregates.facet(new Facet("items", items), new Facet("total", Aggregates.count("n"))));
-        Document answer = collection.aggregate(pipeline).allowDiskUse(true).first();
-        List<Map<String, Object>> rows = new ArrayList<>();
+        // One document holds 16 MB only, so each row becomes one.
+        pipeline.add(Aggregates.unwind("$items", new UnwindOptions().preserveNullAndEmptyArrays(true)));
+        List<Document> out = new ArrayList<>();
         long total = 0;
-        if (answer != null) {
-            List<Document> counted = answer.getList("total", Document.class);
-            total = counted.isEmpty() ? 0 : ((Number) counted.get(0).get("n")).longValue();
-            if (size > 0) {
-                for (Document document : answer.getList("items", Document.class)) {
-                    rows.add(decode.apply(document));
-                }
+        for (Document answer : collection.aggregate(pipeline).allowDiskUse(true)) {
+            List<Document> count = answer.getList("total", Document.class);
+            total = count.isEmpty() ? 0 : count.get(0).get("n", Number.class).longValue();
+            if (answer.get("items") instanceof Document item) {
+                out.add(item);
             }
         }
-        return new QueryEngine.Page(rows, total);
+        return new Counted(out, total);
     }
 
-    /** The sort copies a row is stored with, plus the version of the sorted set, so a changed set is written again. */
-    public static Document sortCopies(Map<String, QueryEngine.Kind> sorted, Map<String, Object> row) {
-        Document copies = new Document(SORT_VERSION, version(sorted));
-        sorted.forEach((column, kind) -> copies.append(column, QueryEngine.sortValue(kind, row.get(column))));
-        return copies;
-    }
-
-    static String version(Map<String, QueryEngine.Kind> sorted) {
-        return new java.util.TreeMap<>(sorted).toString();
-    }
-
-    /** Writes the sort copies of rows stored before the read model kept them, or with another sorted set. */
-    public static void backfillSortCopies(
-            MongoCollection<Document> collection, Map<String, QueryEngine.Kind> sorted, Function<Document, Map<String, Object>> decode) {
-        String version = version(sorted);
-        for (Document document : collection.find(Filters.ne(SORT + "." + SORT_VERSION, version))) {
-            collection.updateOne(
-                    Filters.and(Filters.eq("_id", document.get("_id")), Filters.ne(SORT + "." + SORT_VERSION, version)),
-                    Updates.set(SORT, sortCopies(sorted, decode.apply(document))));
+    /** A page of very large rows: keys and total first, then exactly these versions; a row changed meanwhile starts it again. */
+    private QueryEngine.Page largePage(List<Bson> admitted, List<Bson> cut, long size) {
+        for (int attempt = 1; ; attempt++) {
+            Counted keys = counted(admitted, cut, new Document(Rows.POSITION, 1));
+            if (keys.items().isEmpty()) {
+                return rows(keys, size);
+            }
+            List<Document> versions = keys.items().stream()
+                    .map(key -> new Document("_id", key.get("_id")).append(Rows.POSITION, key.get(Rows.POSITION))).toList();
+            Map<Object, Document> found = new HashMap<>();
+            for (Document document : collection.find(new Document("$or", versions)).projection(NO_WORDS)) {
+                found.put(document.get("_id"), document);
+            }
+            if (found.size() == versions.size() || attempt == LARGE_PAGE_ATTEMPTS) {
+                List<Document> items = versions.stream().map(key -> found.get(key.get("_id"))).filter(Objects::nonNull).toList();
+                return rows(new Counted(items, keys.total()), size);
+            }
         }
     }
 
     @Override
     public List<Map<String, Object>> find(List<List<QueryEngine.Term>> filter) {
         List<Map<String, Object>> rows = new ArrayList<>();
-        for (Document document : collection.find(filter(filter, storedNames)).projection(NO_WORDS)) {
-            rows.add(decode.apply(document));
+        for (Document document : collection.find(filter(filter)).projection(NO_WORDS)) {
+            rows.add(model.row(document));
         }
         return rows;
     }
@@ -153,7 +139,7 @@ public final class MongoStore implements QueryEngine.Store {
             List<List<QueryEngine.Term>> filter, Set<String> columns, Set<String> wordFields, Set<String> keep) {
         Document projection = new Document();
         for (String column : columns) {
-            projection.append(storedNames.getOrDefault(column, column), 1);
+            projection.append(model.field(column), 1);
         }
         // The word arrays come back cut to the words a query word can earn points on.
         List<Object> kept = new ArrayList<>(keep);
@@ -164,14 +150,14 @@ public final class MongoStore implements QueryEngine.Store {
             }
         }
         List<QueryEngine.Candidate> out = new ArrayList<>();
-        for (Document document : collection.find(filter(filter, storedNames)).projection(projection)) {
+        for (Document document : collection.find(filter(filter)).projection(projection)) {
             Map<String, Object> words = null;
             if (!wordFields.isEmpty()) {
-                words = new java.util.HashMap<>();
+                words = new HashMap<>();
                 words.put(QueryEngine.WORDS, document.get(QueryEngine.WORDS));
                 words.put(QueryEngine.SECOND, document.get(QueryEngine.SECOND));
             }
-            out.add(new QueryEngine.Candidate(decode.apply(document), words));
+            out.add(new QueryEngine.Candidate(model.row(document), words));
         }
         return out;
     }
@@ -183,10 +169,10 @@ public final class MongoStore implements QueryEngine.Store {
         }
         List<Object> keys = new ArrayList<>();
         page.forEach(candidate -> keys.add(candidate.row().get(key)));
-        Map<String, Map<String, Object>> byKey = new java.util.HashMap<>();
-        for (Document document : collection.find(filter(List.of(List.of(new QueryEngine.Term(key, keys))), storedNames))
+        Map<String, Map<String, Object>> byKey = new HashMap<>();
+        for (Document document : collection.find(filter(List.of(List.of(new QueryEngine.Term(key, keys)))))
                 .projection(NO_WORDS)) {
-            Map<String, Object> row = decode.apply(document);
+            Map<String, Object> row = model.row(document);
             byKey.put(String.valueOf(row.get(key)), row);
         }
         List<Map<String, Object>> rows = new ArrayList<>();
@@ -212,44 +198,14 @@ public final class MongoStore implements QueryEngine.Store {
         return out;
     }
 
-    /** The AND of ORs as a MongoDB filter; an {@code _id} also matches the ObjectId a string key may be stored as. */
-    public static Bson filter(List<List<QueryEngine.Term>> filter, Map<String, String> storedNames) {
+    /** The AND of ORs as a MongoDB filter. */
+    private Bson filter(List<List<QueryEngine.Term>> filter) {
         List<Bson> all = new ArrayList<>();
         for (List<QueryEngine.Term> any : filter) {
             List<Bson> terms = new ArrayList<>();
-            for (QueryEngine.Term term : any) {
-                String field = storedNames.getOrDefault(term.field(), term.field());
-                List<Object> values = new ArrayList<>(term.values());
-                if (field.equals("_id")) {
-                    for (Object value : term.values()) {
-                        if (value instanceof String text && ObjectId.isValid(text)) {
-                            values.add(new ObjectId(text));
-                        }
-                    }
-                }
-                terms.add(Filters.in(field, values));
-            }
+            any.forEach(term -> terms.add(Filters.in(model.field(term.field()), term.values())));
             all.add(terms.size() == 1 ? terms.get(0) : Filters.or(terms));
         }
         return all.isEmpty() ? new Document() : all.size() == 1 ? all.get(0) : Filters.and(all);
-    }
-
-    /** Creates the ascending indexes a collection's queries use; creating an existing one is a no-op. */
-    public static void ensureIndexes(MongoCollection<Document> collection, List<String> fields) {
-        for (String field : fields) {
-            collection.createIndex(new Document(field, 1));
-        }
-    }
-
-    /** Adds the words to rows stored before the read model kept them; a row saved since is left alone. */
-    public static void reindex(MongoCollection<Document> collection, Function<Document, Map<String, Object>> words) {
-        for (Document document : collection.find(Filters.exists(QueryEngine.WORDS, false))) {
-            Map<String, Object> computed = words.apply(document);
-            collection.updateOne(
-                    Filters.and(Filters.eq("_id", document.get("_id")), Filters.exists(QueryEngine.WORDS, false)),
-                    Updates.combine(
-                            Updates.set(QueryEngine.WORDS, computed.get(QueryEngine.WORDS)),
-                            Updates.set(QueryEngine.SECOND, computed.get(QueryEngine.SECOND))));
-        }
     }
 }

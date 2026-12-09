@@ -8,6 +8,7 @@ public record ProcessManager(
         boolean feel,
         String deliveryGuarantee,
         String idempotencyOwner,
+        String correlationSource,
         String correlationField,
         Schema state,
         List<EventRef> startsWhen,
@@ -17,7 +18,13 @@ public record ProcessManager(
 
     public record EventRef(String boundedContext, String aggregate, String event) {}
 
-    public record CommandRef(String boundedContext, String aggregate, String command) {}
+    /** {@code boundary} is the one the command is bound to, null for a command of an aggregate. */
+    public record CommandRef(String boundedContext, String aggregate, String command, String boundary) {
+
+        public CommandRef(String boundedContext, String aggregate, String command) {
+            this(boundedContext, aggregate, command, null);
+        }
+    }
 
     /** {@code after} as a value and unit, or {@code at} naming a state property. */
     public record Timer(String name, long afterValue, String afterUnit, String at) {}
@@ -30,15 +37,4 @@ public record ProcessManager(
             List<String> setTimers,
             List<String> cancelTimers,
             List<CommandRef> emits) {}
-
-    /** Every event the process manager reads, in model order, each once. */
-    public List<EventRef> feed() {
-        java.util.LinkedHashSet<EventRef> events = new java.util.LinkedHashSet<>(startsWhen);
-        reactions.stream().map(Reaction::when).filter(java.util.Objects::nonNull).forEach(events::add);
-        return List.copyOf(events);
-    }
-
-    public boolean startsOn(EventRef event) {
-        return startsWhen.contains(event);
-    }
 }

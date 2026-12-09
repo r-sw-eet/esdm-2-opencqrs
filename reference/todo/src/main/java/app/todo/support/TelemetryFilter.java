@@ -7,6 +7,8 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.List;
+import java.util.regex.Pattern;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
@@ -17,16 +19,17 @@ import org.springframework.web.filter.OncePerRequestFilter;
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class TelemetryFilter extends OncePerRequestFilter {
 
-    public static final String CORRELATION_HEADER = "X-Correlation-ID";
+    private static final List<String> CORRELATION_HEADERS = List.of("x-correlation-id", "x-request-id", "request-id");
+    /** What a caller may put into headers, events and logs: up to 200 visible ASCII characters. */
+    private static final Pattern PLAIN = Pattern.compile("[!-~]{1,200}");
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
-        String asked = request.getHeader(CORRELATION_HEADER);
-        String correlationId = asked == null || asked.isBlank() ? Write.newId() : asked;
-        String query = request.getQueryString();
-        String target = request.getRequestURL() + (query == null ? "" : "?" + query);
-        Span span = Telemetry.serve(request.getMethod(), request.getRequestURI(), target, correlationId);
+        String correlationId = CORRELATION_HEADERS.stream().map(request::getHeader).filter(asked -> asked != null && PLAIN.matcher(asked).matches())
+                .findFirst().orElseGet(Ulid::next);
+        response.setHeader(CORRELATION_HEADERS.getFirst(), correlationId);
+        Span span = Telemetry.serve(request.getMethod(), request.getRequestURI(), correlationId);
         Throwable failure = null;
         Scope scope = span.makeCurrent();
         try {

@@ -40,6 +40,7 @@
     "store": {
       "files": [
         "src/main/java/app/todo/support/Store.java",
+        "src/main/java/app/todo/support/Times.java",
         "src/main/java/app/todo/config/StoreConfiguration.java"
       ],
       "functions": {
@@ -190,6 +191,8 @@
     "rows": {
       "files": [
         "src/main/java/app/todo/support/Rows.java",
+        "src/main/java/app/todo/support/ReadModels.java",
+        "src/main/java/app/todo/support/Upgrade.java",
         "src/main/java/app/todo/support/MongoStore.java",
         "src/main/java/app/todo/config/ReadStoreConfiguration.java"
       ],
@@ -206,7 +209,9 @@
       "files": [
         "src/main/java/app/todo/support/QueryEngine.java",
         "src/main/java/app/todo/support/Text.java",
-        "src/main/java/app/todo/support/MongoStore.java"
+        "src/main/java/app/todo/support/ReadModel.java",
+        "src/main/java/app/todo/support/Vocabulary.java",
+        "src/main/java/app/todo/support/Numbers.java"
       ],
       "functions": {
         "parse_params": "parseParams",
@@ -224,6 +229,10 @@
       "files": [
         "src/main/java/app/todo/Application.java",
         "src/main/java/app/todo/support/Worker.java",
+        "src/main/java/app/todo/support/Heartbeat.java",
+        "src/main/java/app/todo/support/Stop.java",
+        "src/main/java/app/todo/support/Roles.java",
+        "src/main/java/app/todo/support/Starting.java",
         "src/main/java/app/todo/config/HealthController.java",
         "src/main/java/app/todo/dev/DevController.java",
         "src/main/java/app/todo/support/Ops.java",
@@ -295,7 +304,8 @@
       "eventStore",
       "readStore",
       "subscriptions",
-      "processes"
+      "processes",
+      "worker"
     ]
   }
 }

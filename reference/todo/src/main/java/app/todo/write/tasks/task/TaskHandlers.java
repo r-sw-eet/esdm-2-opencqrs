@@ -10,43 +10,49 @@ import app.todo.write.tasks.task.events.TaskCompletionChangedEvent;
 import app.todo.write.tasks.task.events.TaskDeletedEvent;
 import app.todo.support.IllegalTransitionException;
 import com.opencqrs.framework.command.CommandEventPublisher;
-import com.opencqrs.framework.command.CommandHandlerConfiguration;
 import com.opencqrs.framework.command.CommandHandling;
-import com.opencqrs.framework.command.StateRebuilding;
+import com.opencqrs.framework.command.SourcingMode;
 import java.util.Map;
+import com.opencqrs.framework.command.CommandHandlerConfiguration;
+import com.opencqrs.framework.command.StateRebuilding;
+import java.util.List;
 
 /** Decide (command handling) and evolve (state rebuilding) for the {@code task} aggregate. */
 @CommandHandlerConfiguration
 public class TaskHandlers {
 
-    @CommandHandling
+    @CommandHandling(sourcingMode = SourcingMode.NONE)
     public String decideAddTask(
             AddTaskCommand command, Map<String, ?> metaData, CommandEventPublisher<TaskState> publisher) {
-        publisher.publish(new TaskAddedEvent(command.id(), command.title()), metaData);
+        TaskAddedEvent event = new TaskAddedEvent(command.id(), command.title());
+        publisher.publish(event, metaData);
         return command.id();
     }
 
-    @CommandHandling
+    @CommandHandling(sourcingMode = SourcingMode.LOCAL)
     public String decideRenameTask(
             TaskState state, RenameTaskCommand command, Map<String, ?> metaData, CommandEventPublisher<TaskState> publisher) {
         admit("rename-task", state, java.util.Set.of("open"));
-        publisher.publish(new TaskRenamedEvent(command.id(), command.title()), metaData);
+        TaskRenamedEvent event = new TaskRenamedEvent(command.id(), command.title());
+        publisher.publish(event, metaData);
         return command.id();
     }
 
-    @CommandHandling
+    @CommandHandling(sourcingMode = SourcingMode.LOCAL)
     public String decideSetCompletion(
             TaskState state, SetCompletionCommand command, Map<String, ?> metaData, CommandEventPublisher<TaskState> publisher) {
         admit("set-completion", state, java.util.Set.of("open"));
-        publisher.publish(new TaskCompletionChangedEvent(command.id(), command.completed()), metaData);
+        TaskCompletionChangedEvent event = new TaskCompletionChangedEvent(command.id(), command.completed());
+        publisher.publish(event, metaData);
         return command.id();
     }
 
-    @CommandHandling
+    @CommandHandling(sourcingMode = SourcingMode.LOCAL)
     public String decideDeleteTask(
             TaskState state, DeleteTaskCommand command, Map<String, ?> metaData, CommandEventPublisher<TaskState> publisher) {
         admit("delete-task", state, java.util.Set.of("open"));
-        publisher.publish(new TaskDeletedEvent(command.id(), state.title()), metaData);
+        TaskDeletedEvent event = new TaskDeletedEvent(command.id(), state.title() == null ? "" : state.title());
+        publisher.publish(event, metaData);
         return command.id();
     }
 
@@ -57,21 +63,30 @@ public class TaskHandlers {
 
     @StateRebuilding
     public TaskState evolve(TaskRenamedEvent event, TaskState state) {
+        if (state == null) {
+            return evolve(event, new TaskState(null, null, false, "open"));
+        }
         return new TaskState(event.id(), event.title(), state.completed(), state.status());
     }
 
     @StateRebuilding
     public TaskState evolve(TaskCompletionChangedEvent event, TaskState state) {
+        if (state == null) {
+            return evolve(event, new TaskState(null, null, false, "open"));
+        }
         return new TaskState(event.id(), state.title(), event.completed(), state.status());
     }
 
     @StateRebuilding
     public TaskState evolve(TaskDeletedEvent event, TaskState state) {
+        if (state == null) {
+            return evolve(event, new TaskState(null, null, false, "open"));
+        }
         return new TaskState(event.id(), event.title(), state.completed(), "deleted");
     }
 
     /** The state the subject's events fold into, oldest first; null before the first. */
-    public TaskState fold(java.util.List<?> events) {
+    public TaskState fold(List<?> events) {
         TaskState state = null;
         for (Object event : events) {
             state = switch (event) {

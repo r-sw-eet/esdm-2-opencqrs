@@ -1,0 +1,316 @@
+package {{pkg}}.support;
+
+import static {{pkg}}.support.Kit.*;
+
+import com.mongodb.client.MongoCollection;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.function.*;
+import org.bson.Document;
+
+/** The fixtures of the process manager loan-watch, and an engine on the read store of the test. */
+public final class Loans {
+
+    public static final ProcessManager.Definition LOANS = {{pkg}}.processes.LoanWatchProcessManager.DEFINITION;
+    public static final String PAST = "2020-01-01T00:00:00.000Z";
+    public static final String FUTURE = "2099-01-01T00:00:00.000Z";
+    public static final String LATER = "2099-02-01T00:00:00.000Z";
+
+    private Loans() {}
+
+    public static Document with(Document document, Object... pairs) {
+        for (int i = 0; i < pairs.length; i += 2) {
+            document.put((String) pairs[i], pairs[i + 1]);
+        }
+        return document;
+    }
+
+    public static Document without(Document document, String... fields) {
+        List.of(fields).forEach(document::remove);
+        return document;
+    }
+
+    public static Document base(Object... pairs) {
+        return with(new Document("_id", "l1").append("state", new Document("id", "l1")).append("position", 1).append("retired", false)
+                .append("retiredAt", null).append("timers", new Document()).append("nextDue", null).append("outbox", List.of())
+                .append("halted", null), pairs);
+    }
+
+    public static Document halt(Object... pairs) {
+        return with(new Document("error", "x").append("command", null)
+                .append("event", new Document("id", "1").append("type", "library.loan.loan-renewed"))
+                .append("attempts", 3).append("since", "2026-01-01T00:00:00.000Z"), pairs);
+    }
+
+    public static Document charge(Object... pairs) {
+        return with(new Document("id", "loan-watch:l1:1:0").append("command", "charge-fine").append("type", "library.fine.charge-fine")
+                .append("data", new Document("id", "f1").append("loanId", "l1").append("readerId", "r1").append("amount", 200)), pairs);
+    }
+
+    public static Document due(String armingId) {
+        return new Document("armingId", armingId).append("due", PAST);
+    }
+
+    private static ProcessManager.FeedEvent event(long position, String type, Map<String, Object> data, Object... more) {
+        for (int i = 0; i < more.length; i += 2) {
+            data.put((String) more[i], more[i + 1]);
+        }
+        return new ProcessManager.FeedEvent("" + position, position, "library.loan." + type, "2026-01-01T00:00:00.000Z", data);
+    }
+
+    public static ProcessManager.FeedEvent renewed(long position, Object... more) {
+        return event(position, "loan-renewed", map("id", "l1", "remindAt", FUTURE, "dueAt", LATER), more);
+    }
+
+    public static ProcessManager.FeedEvent overdue(long position, Object... more) {
+        return event(position, "loan-overdue", map("id", "l1"), more);
+    }
+
+    public static ProcessManager.FeedEvent held(long position, Object... more) {
+        return event(position, "hold-placed", map("id", "l1", "heldFor", "r2"), more);
+    }
+
+    public static ProcessManager.FeedEvent opened(long position, Object... more) {
+        return event(position, "loan-opened", map("id", "l1", "copyId", "c1", "readerId", "r1", "remindAt", FUTURE, "dueAt", LATER), more);
+    }
+
+    public static ProcessManager.FeedEvent returned(long position, Object... more) {
+        return event(position, "loan-returned", map("id", "l1", "copyId", "c1"), more);
+    }
+
+    public static MongoCollection<Document> instances() {
+        return store0().getCollection("pm_loan_watch");
+    }
+
+    public static MongoCollection<Document> inbox() {
+        return store0().getCollection("pm_loan_watch_inbox");
+    }
+
+    public static void empty() {
+        instances().deleteMany(new Document());
+        inbox().deleteMany(new Document());
+    }
+
+    public static void put(Document... documents) {
+        for (Document document : documents) {
+            instances().replaceOne(new Document("_id", document.get("_id")), document, new com.mongodb.client.model.ReplaceOptions().upsert(true));
+        }
+    }
+
+    public static Document get() {
+        return get("l1");
+    }
+
+    public static Document get(String id) {
+        return instances().find(new Document("_id", id)).first();
+    }
+
+    public static List<String> parked() {
+        List<String> ids = new ArrayList<>();
+        inbox().find().sort(new Document("position", 1)).forEach(entry -> ids.add(entry.getString("_id")));
+        return ids;
+    }
+
+    public static List<String> owed(Document instance) {
+        return instance.getList("outbox", Document.class).stream().map(command -> command.getString("id")).toList();
+    }
+
+    /** Holds an event back as the worker does for a halted instance, without its mark. */
+    public static void holdBack(ProcessManager.FeedEvent event) {
+        inbox().insertOne(new Document("_id", "l1:" + event.id()).append("instance", "l1").append("position", event.position())
+                .append("event", new Document("id", event.id()).append("position", event.position()).append("type", event.type())
+                        .append("time", event.time()).append("data", new Document(event.data()))));
+    }
+
+    /** The same process, but {@code first} runs before the step of an event type or a timer. */
+    public static ProcessManager.Definition before(String trigger, Runnable first) {
+        List<ProcessManager.Reaction> reactions = LOANS.reactions().stream().map(r ->
+                trigger.equals(r.timer()) || ("library.loan." + trigger).equals(r.event())
+                        ? new ProcessManager.Reaction(r.event(), r.timer(), (state, event) -> {
+                            first.run();
+                            return r.condition() == null || r.condition().of(state, event);
+                        }, r.set(), r.cancelTimers(), r.setTimers(), r.emits(), r.emit())
+                        : r).toList();
+        return new ProcessManager.Definition(LOANS.name(), LOANS.correlationField(), LOANS.stateDefaults(), LOANS.feed(), LOANS.startsWhen(),
+                LOANS.endsWhen(), LOANS.timers(), reactions);
+    }
+
+    /** The feed of an engine as a test sets it. */
+    public static final class Reads implements Subscription.Feed {
+        public volatile Long newest = 0L;
+        public volatile Long reached = 0L;
+        public volatile boolean running = true;
+        public volatile Callable<Long> asks = () -> newest;
+        public final AtomicInteger asked = new AtomicInteger();
+
+        @Override
+        public Long newest() {
+            asked.incrementAndGet();
+            try {
+                return asks.call();
+            } catch (Exception thrown) {
+                throw Failure.rethrow(thrown);
+            }
+        }
+
+        @Override
+        public Long reached() {
+            return reached;
+        }
+
+        @Override
+        public boolean running() {
+            return running;
+        }
+    }
+
+    /** A feed that has handled everything. */
+    public static final Subscription.Feed STEADY = new Reads();
+
+    /** The feed and the engine of loan-watch in this process, whose commands go to the test. */
+    public static final class Watch implements Subscription.Definition {
+        private final Subscription.Definition real = definition({{pkg}}.processes.LoanWatchProcessManager.class);
+        public final ProcessEngine engine;
+        public Consumer<Subscription.Event> first = raw -> {};
+
+        public Watch(ProcessManager.Definition definition, ProcessEngine.Sender sender) {
+            engine = new ProcessEngine(definition, database(), sender, Subscription.feed(definition.id(), Kit.store(), registry()));
+            engine.prepare();
+        }
+
+        @Override
+        public String id() {
+            return real.id();
+        }
+
+        @Override
+        public Subscription.Start start() {
+            return real.start();
+        }
+
+        @Override
+        public boolean takes(Subscription.Event raw) {
+            return real.takes(raw);
+        }
+
+        @Override
+        public Map<String, Class<?>> types() {
+            return real.types();
+        }
+
+        @Override
+        public Object key(Object event, Subscription.Event raw) {
+            return real.key(event, raw);
+        }
+
+        @Override
+        public void handle(Object event, Subscription.Event raw) {
+            first.accept(raw);
+            engine.handle(new ProcessManager.FeedEvent(raw.id(), raw.position(), raw.type(), Times.text(raw.time()), raw.payload()));
+        }
+
+        /** Reads on until the driver ends, with the timers beside it. */
+        public Watch go() {
+            engine.start();
+            closing(engine::stop);
+            Kit.run(this);
+            return this;
+        }
+    }
+
+    public static Document watching() {
+        return collection("subscriptions").find(new Document("_id", "pm_loan_watch_1")).first();
+    }
+
+    /** True once the feed of loan-watch has handled everything that is stored. */
+    public static boolean settled() throws Exception {
+        long head = Kit.store().head();
+        return until(20_000, () -> watching().get("position") instanceof Number at && at.longValue() >= head);
+    }
+
+    private static void store(String type, String id, Map<String, Object> data, Object... more) {
+        for (int i = 0; i < more.length; i += 2) {
+            data.put((String) more[i], more[i + 1]);
+        }
+        append("/loan/" + id, "library.loan." + type, data);
+    }
+
+    /** Stores a loan whose reminder came due long ago. */
+    public static void storeOpened(String id, Object... more) {
+        store("loan-opened", id, map("id", id, "copyId", "c-" + id, "readerId", "r1", "email", "r1@example.org", "title", "T", "status", "on-loan",
+                "remindAt", PAST, "dueAt", FUTURE), more);
+    }
+
+    public static void storeRenewed(String id, Object... more) {
+        store("loan-renewed", id, map("id", id, "remindAt", PAST, "dueAt", FUTURE, "status", "on-loan"), more);
+    }
+
+    public static void storeReturned(String id, Object... more) {
+        store("loan-returned", id, map("id", id, "copyId", "c-" + id, "returnedOn", "2026-01-01", "status", "returned"), more);
+    }
+
+    /** What was sent, in order; {@code first} may throw before the command takes effect. */
+    public static final class Sent implements ProcessEngine.Sender {
+        public final List<String> ids = new CopyOnWriteArrayList<>();
+        public final List<String> types = new CopyOnWriteArrayList<>();
+        private final List<Map.Entry<String, Map<String, Object>>> all = new CopyOnWriteArrayList<>();
+
+        /** The ids in the data of the commands of one type. */
+        public List<Object> of(String type) {
+            return all.stream().filter(command -> command.getKey().endsWith("." + type)).map(command -> command.getValue().get("id")).toList();
+        }
+
+        public Consumer<String> first = id -> {};
+
+        @Override
+        public void send(String type, Map<String, Object> data, Map<String, Object> meta) {
+            String id = String.valueOf(meta.get(Write.CAUSATION));
+            ids.add(id);
+            types.add(type.substring(type.lastIndexOf('.') + 1));
+            all.add(Map.entry(type, data));
+            first.accept(id);
+        }
+    }
+
+    public static ProcessEngine engine(ProcessManager.Definition definition, ProcessEngine.Sender sender) {
+        return engine(definition, sender, STEADY);
+    }
+
+    public static ProcessEngine engine(ProcessManager.Definition definition, ProcessEngine.Sender sender, Subscription.Feed feed) {
+        return new ProcessEngine(definition, store0(), sender, feed);
+    }
+
+    public static ProcessManager.Step step(Document from, ProcessManager.FeedEvent event) {
+        return ProcessManager.onEvent(LOANS, ProcessManager.stored(LOANS, from), event);
+    }
+
+    public static ProcessManager.Step fire(Document from, String timer, String armingId) {
+        return ProcessManager.onTimer(LOANS, ProcessManager.stored(LOANS, from), timer, armingId);
+    }
+
+    /** Ticks until the condition holds; the pauses between two sends pass in real time. */
+    public static void ticksUntil(ProcessEngine engine, Callable<Boolean> reached) throws Exception {
+        if (!until(20_000, () -> {
+            engine.tick();
+            return reached.call();
+        })) {
+            throw new AssertionError("not reached: " + instances().find().into(new ArrayList<>()));
+        }
+    }
+
+    /** Some more ticks, for what must not happen. */
+    public static void ticks(ProcessEngine engine, long millis) throws Exception {
+        until(millis, () -> {
+            engine.tick();
+            return false;
+        });
+    }
+
+    public static Map<String, Object> ops(String... arguments) {
+        Registry registry = new Registry(store0());
+        Ops.Answer answer = Ops.answered(() -> arguments[0].equals("retry-instance") ? Ops.opsRetryInstance(registry, arguments[1], arguments[2])
+                : Ops.opsSkipInstance(registry, arguments[1], arguments[2], arguments[3]));
+        return map("code", answer.code(), "body", answer.body());
+    }
+}

@@ -5,86 +5,76 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/**
- * A FEEL context literal whose values may be contexts again, with name or string keys:
- * {@code { set: { outcome: "expired" }, emit: { "move-to-free-plan": { id: state.id } } }}
- * (proposal 0006 section 1). A value is a {@link FeelNode} or a nested {@code Map}.
- */
+/** A FEEL context literal such as <code>{ requestId: id, "move-to-free-plan": null }</code>, cut into the texts of its entries. */
 public final class ContextLiteral {
 
     private ContextLiteral() {}
 
-    public static Map<String, Object> parse(String source) {
+    /** The entries in the order of the author; a key is a name or a text. */
+    public static Map<String, String> entries(String source) {
+        return entries(source, true);
+    }
+
+    static Map<String, String> entries(String source, boolean quotedKeys) {
         String body = source.trim();
-        if (!body.startsWith("{") || !body.endsWith("}")) {
-            throw new FeelException("Expected a FEEL context literal: { key: expression, ... }");
+        if (!body.startsWith("{") || !body.endsWith("}") || body.length() < 2) {
+            throw new FeelException("not a FEEL context literal: { key: expression, ... }");
         }
-        Map<String, Object> entries = new LinkedHashMap<>();
-        for (String entry : split(body.substring(1, body.length() - 1))) {
+        Map<String, String> entries = new LinkedHashMap<>();
+        for (String entry : parts(body.substring(1, body.length() - 1), ',', Integer.MAX_VALUE)) {
             if (entry.isBlank()) {
                 continue;
             }
-            int colon = colonAt(entry);
-            if (colon < 0) {
-                throw new FeelException("Context entry is not \"key: value\": \"" + entry.trim() + "\"");
+            List<String> sides = parts(entry, ':', 2);
+            if (sides.size() < 2) {
+                throw new FeelException("entry is not \"key: value\": \"" + entry.trim() + "\"");
             }
-            String key = key(entry.substring(0, colon).trim());
-            if (entries.containsKey(key)) {
-                throw new FeelException("Context assigns \"" + key + "\" twice");
+            String key = sides.getFirst().trim();
+            if (quotedKeys && key.matches("\"[^\"]*\"")) {
+                key = key.substring(1, key.length() - 1);
+            } else if (!key.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+                throw new FeelException("\"" + key + "\" is not a key");
             }
-            String value = entry.substring(colon + 1).trim();
-            entries.put(key, value.startsWith("{") ? parse(value) : Feel.parse(value));
+            if (entries.putIfAbsent(key, sides.getLast().trim()) != null) {
+                throw new FeelException("\"" + key + "\" appears twice");
+            }
         }
         return entries;
     }
 
-    private static String key(String raw) {
-        if (raw.length() >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
-            return raw.substring(1, raw.length() - 1);
-        }
-        if (!raw.matches("[A-Za-z_][A-Za-z0-9_]*")) {
-            throw new FeelException("Context key is neither a name nor a string: \"" + raw + "\"");
-        }
-        return raw;
+    /** The entries with their expressions. */
+    public static Map<String, FeelNode> expressions(String source) {
+        return parsed(entries(source));
     }
 
-    private static List<String> split(String body) {
+    static Map<String, FeelNode> parsed(Map<String, String> entries) {
+        Map<String, FeelNode> expressions = new LinkedHashMap<>();
+        entries.forEach((key, value) -> expressions.put(key, Feel.parse(value)));
+        return expressions;
+    }
+
+    // A separator inside of brackets or of a text belongs to the part.
+    private static List<String> parts(String body, char separator, int most) {
         List<String> parts = new ArrayList<>();
         int depth = 0;
-        boolean inString = false;
+        boolean inText = false;
         int start = 0;
-        for (int i = 0; i < body.length(); i++) {
+        for (int i = 0; i < body.length() && parts.size() < most - 1; i++) {
             char c = body.charAt(i);
             if (c == '"') {
-                inString = !inString;
-            } else if (!inString && (c == '(' || c == '[' || c == '{')) {
+                inText = !inText;
+            } else if (inText) {
+                continue;
+            } else if ("([{".indexOf(c) >= 0) {
                 depth++;
-            } else if (!inString && (c == ')' || c == ']' || c == '}')) {
+            } else if (")]}".indexOf(c) >= 0) {
                 depth--;
-            } else if (!inString && depth == 0 && c == ',') {
+            } else if (depth == 0 && c == separator) {
                 parts.add(body.substring(start, i));
                 start = i + 1;
             }
         }
         parts.add(body.substring(start));
         return parts;
-    }
-
-    private static int colonAt(String entry) {
-        int depth = 0;
-        boolean inString = false;
-        for (int i = 0; i < entry.length(); i++) {
-            char c = entry.charAt(i);
-            if (c == '"') {
-                inString = !inString;
-            } else if (!inString && (c == '(' || c == '[' || c == '{')) {
-                depth++;
-            } else if (!inString && (c == ')' || c == ']' || c == '}')) {
-                depth--;
-            } else if (!inString && depth == 0 && c == ':') {
-                return i;
-            }
-        }
-        return -1;
     }
 }

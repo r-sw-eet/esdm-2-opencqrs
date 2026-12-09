@@ -1,0 +1,320 @@
+package {{pkg}}.support;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import tools.jackson.databind.json.JsonMapper;
+
+/**
+ * The event table and its hash chain (blueprint section 9): {@code id} is the order of the whole log, {@code playhead}
+ * the version of one subject, and the unique index the last guard of a concurrent append.
+ */
+final class Schema {
+
+    /** A schema statement that waits for a table holds up every statement behind it, so it gives up early. */
+    static final long SCHEMA_LOCK_TIMEOUT_MS = 2_000;
+
+    /** Rows of one read of {@code ops verify}. */
+    static final int VERIFY_PAGE = 5_000;
+
+    private Schema() {}
+
+    private record Index(String name, String columns, String shape) {}
+
+    private static final Index UNIQUE = new Index("eventstore_subject_playhead", null, "UNIQUE INDEX | btree (subject, playhead)");
+    private static final Index PAYLOAD = new Index("eventstore_payload", "USING gin ((data->'payload') jsonb_path_ops)",
+            "gin (((data -> 'payload'::text)) jsonb_path_ops)");
+
+    private static final List<String> OWN_COLUMNS =
+            List.of("id", "source", "subject", "type", "spec_version", "data", "playhead", "recorded_on");
+    private static final Map<String, String> ADDED = ordered("predecessor_hash", "TEXT", "hash", "TEXT", "hash_version", "INTEGER");
+
+    private static final String TABLE = """
+            CREATE TABLE IF NOT EXISTS eventstore (
+                id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                source       TEXT        NOT NULL,
+                subject      TEXT        NOT NULL,
+                type         TEXT        NOT NULL,
+                spec_version TEXT        NOT NULL DEFAULT '1.0',
+                data         JSONB       NOT NULL,
+                playhead     BIGINT      NOT NULL,
+                recorded_on  TIMESTAMPTZ NOT NULL DEFAULT now(),
+                predecessor_hash TEXT,
+                hash         TEXT,
+                hash_version INTEGER,
+                CONSTRAINT eventstore_subject_playhead UNIQUE (subject, playhead)
+            )""";
+
+    /** The one formula of the chain, version 1: the trigger writes with it, verify reads with it. */
+    private static String hashOf(String row) {
+        return """
+                encode(sha256(convert_to(jsonb_build_array(
+                    R.predecessor_hash, R.id, R.subject, R.type, R.source,
+                    R.data->'nimbusMeta'->>'correlationid', R.data->'nimbusMeta'->>'causation', R.data->'payload',
+                    to_char(R.recorded_on AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                )::text, 'UTF8')), 'hex')""".replace("R.", row + ".");
+    }
+
+    // Triggers fire in the order of their names: the one of an older release sorts before this one, so this one writes last.
+    private static final String TRIGGER = "eventstore_hash_chain_v1";
+    private static final String OLDER_TRIGGER = "eventstore_hash_chain";
+
+    private record Function(String name, String head, String body) {}
+
+    // Each release calls the functions of its own version. A changed body needs a new version in its name.
+    private static final List<Function> FUNCTIONS = List.of(
+            new Function(TRIGGER, "() RETURNS trigger", """
+
+                    BEGIN
+                        SELECT hash INTO NEW.predecessor_hash FROM eventstore WHERE id < NEW.id ORDER BY id DESC LIMIT 1;
+                        NEW.predecessor_hash := COALESCE(NEW.predecessor_hash, repeat('0', 64));
+                        NEW.recorded_on := COALESCE(NEW.recorded_on, now());
+                        NEW.hash_version := 1;
+                        NEW.hash := HASH;
+                        RETURN NEW;
+                    END\s""".replace("HASH", hashOf("NEW"))),
+            // A precondition that does not hold raises P0409, which the client answers as a conflict.
+            new Function("eventstore_append_v1", "(preconditions JSONB, events JSONB) RETURNS JSONB", """
+
+                    DECLARE
+                        pre JSONB;
+                        ev JSONB;
+                        written JSONB := '[]'::jsonb;
+                        row_id BIGINT;
+                        row_at TIMESTAMPTZ;
+                    BEGIN
+                        FOR pre IN SELECT * FROM jsonb_array_elements(preconditions) LOOP
+                            IF pre->>'kind' = 'pristine'
+                                    AND EXISTS (SELECT 1 FROM eventstore WHERE subject = pre->>'subject') THEN
+                                RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'subject is not pristine: ' || (pre->>'subject');
+                            ELSIF pre->>'kind' = 'populated'
+                                    AND NOT EXISTS (SELECT 1 FROM eventstore WHERE subject = pre->>'subject') THEN
+                                RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'subject is not populated: ' || (pre->>'subject');
+                            ELSIF pre->>'kind' = 'on-event'
+                                    AND (SELECT id FROM eventstore WHERE subject = pre->>'subject' ORDER BY playhead DESC LIMIT 1)::text
+                                        IS DISTINCT FROM pre->>'eventId' THEN
+                                RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'subject moved on: ' || (pre->>'subject');
+                            ELSIF pre->>'kind' = 'guard' AND EXISTS (
+                                    SELECT 1 FROM eventstore e, jsonb_array_elements(pre->'clauses') c
+                                    WHERE e.id > COALESCE((pre->>'after')::bigint, 0) AND e.type = c->>'type'
+                                        AND e.data->'payload' @> (c->'fields')) THEN
+                                RAISE EXCEPTION USING ERRCODE = 'P0409', MESSAGE = 'an event of the boundary arrived since it was read';
+                            END IF;
+                        END LOOP;
+                        FOR ev IN SELECT * FROM jsonb_array_elements(events) LOOP
+                            INSERT INTO eventstore (source, subject, type, spec_version, data, playhead)
+                                VALUES (ev->>'source', ev->>'subject', ev->>'type', '1.0', ev->'data',
+                                    (SELECT COALESCE(max(playhead), 0) + 1 FROM eventstore WHERE subject = ev->>'subject'))
+                                RETURNING id, recorded_on INTO row_id, row_at;
+                            written := written || jsonb_build_array(jsonb_build_object('id', row_id,
+                                'recordedOn', to_char(row_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')));
+                        END LOOP;
+                        RETURN written;
+                    END\s"""),
+            // Group commit: the appends that queued while the last one ran share one transaction, each in a subtransaction.
+            new Function("eventstore_append_batch_v1", "(items JSONB, lock_key BIGINT) RETURNS JSONB", """
+
+                    DECLARE
+                        item JSONB;
+                        results JSONB := '[]'::jsonb;
+                    BEGIN
+                        PERFORM pg_advisory_xact_lock(lock_key);
+                        FOR item IN SELECT * FROM jsonb_array_elements(items) LOOP
+                            BEGIN
+                                results := results || jsonb_build_array(jsonb_build_object('events',
+                                    eventstore_append_v1(item->'preconditions', item->'events')));
+                            EXCEPTION WHEN OTHERS THEN
+                                results := results || jsonb_build_array(jsonb_build_object('state', SQLSTATE, 'message', SQLERRM));
+                            END;
+                        END LOOP;
+                        PERFORM pg_notify('eventstore', '');
+                        RETURN results;
+                    END\s"""));
+
+    // ---- boot -----------------------------------------------------------------------------------
+
+    /** Read without a lock on the table, so it never waits behind a schema change or a long reader. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> catalog(Connection connection) throws SQLException {
+        String functions = quoted(FUNCTIONS.stream().map(Function::name).toList());
+        String indexes = quoted(List.of(UNIQUE.name(), PAYLOAD.name()));
+        try (Statement statement = connection.createStatement(); ResultSet row = statement.executeQuery("""
+                WITH store AS (SELECT to_regclass(quote_ident(current_schema()) || '.eventstore')::oid AS oid)
+                SELECT jsonb_build_object(
+                    'present', (SELECT oid IS NOT NULL FROM store),
+                    'columns', (SELECT COALESCE(jsonb_agg(a.attname), '[]') FROM pg_attribute a, store
+                        WHERE a.attrelid = store.oid AND a.attnum > 0 AND NOT a.attisdropped),
+                    'triggers', (SELECT COALESCE(jsonb_agg(t.tgname), '[]') FROM pg_trigger t, store
+                        WHERE t.tgrelid = store.oid AND NOT t.tgisinternal),
+                    'functions', (SELECT COALESCE(jsonb_object_agg(p.proname, p.prosrc), '{}') FROM pg_proc p
+                        WHERE p.pronamespace = current_schema()::regnamespace AND p.proname IN (%s)),
+                    'indexes', (SELECT COALESCE(jsonb_object_agg(indexname, jsonb_build_array(tablename, indexdef)), '{}') FROM pg_indexes
+                        WHERE schemaname = current_schema() AND indexname IN (%s))
+                )::text""".formatted(functions, indexes))) {
+            row.next();
+            return JsonMapper.shared().readValue(row.getString(1), Map.class);
+        }
+    }
+
+    /** What no schema statement mends: a table or an index of the name that is not the event store's. */
+    private static List<String> problems(Map<String, Object> have) {
+        List<String> problems = new ArrayList<>();
+        Map<?, ?> indexes = (Map<?, ?>) have.get("indexes");
+        for (Index index : List.of(UNIQUE, PAYLOAD)) {
+            if (indexes.get(index.name()) instanceof List<?> found && !(found.get(0).equals("eventstore")
+                    && List.of(index.shape().split(" \\| ")).stream().allMatch(String.valueOf(found.get(1))::contains))) {
+                problems.add("index " + index.name() + " is not the event store's: " + found.get(1));
+            }
+        }
+        if (Boolean.TRUE.equals(have.get("present"))) {
+            List<String> lacking = OWN_COLUMNS.stream().filter(name -> !((List<?>) have.get("columns")).contains(name)).toList();
+            if (!lacking.isEmpty()) {
+                problems.add("table eventstore has no column " + String.join(", ", lacking));
+            }
+            if (!indexes.containsKey(UNIQUE.name())) {
+                problems.add("index " + UNIQUE.name() + " is missing");
+            }
+        }
+        return problems;
+    }
+
+    /** The statements from what the database holds to this release, each harmless when another process was first. */
+    private static List<String> missing(Map<String, Object> have) {
+        List<String> statements = new ArrayList<>();
+        if (!Boolean.TRUE.equals(have.get("present"))) {
+            statements.add(TABLE);
+        } else {
+            List<String> added = new ArrayList<>();
+            ADDED.forEach((name, type) -> {
+                if (!((List<?>) have.get("columns")).contains(name)) {
+                    added.add("ADD COLUMN IF NOT EXISTS " + name + " " + type);
+                }
+            });
+            if (!added.isEmpty()) {
+                statements.add("ALTER TABLE eventstore " + String.join(", ", added));
+            }
+        }
+        // Boundary reads select events by type and payload values.
+        if (!((Map<?, ?>) have.get("indexes")).containsKey(PAYLOAD.name())) {
+            statements.add("CREATE INDEX IF NOT EXISTS " + PAYLOAD.name() + " ON eventstore " + PAYLOAD.columns());
+        }
+        for (Function function : FUNCTIONS) {
+            if (!function.body().equals(((Map<?, ?>) have.get("functions")).get(function.name()))) {
+                statements.add("CREATE OR REPLACE FUNCTION " + function.name() + function.head() + " AS $$" + function.body()
+                        + "$$ LANGUAGE plpgsql");
+            }
+        }
+        List<?> triggers = (List<?>) have.get("triggers");
+        if (!triggers.contains(TRIGGER)) {
+            statements.add("CREATE OR REPLACE TRIGGER " + TRIGGER + " BEFORE INSERT ON eventstore FOR EACH ROW EXECUTE FUNCTION "
+                    + TRIGGER + "()");
+        }
+        if (triggers.contains(OLDER_TRIGGER)) {
+            statements.add("DROP TRIGGER IF EXISTS " + OLDER_TRIGGER + " ON eventstore");
+        }
+        return statements;
+    }
+
+    /**
+     * Both roles make the schema at boot; a complete one is only read. The change is one statement without a limit on the
+     * server, so the server completes one that takes longer than this process waits, and the next try finds it done.
+     */
+    static void ensure(Store.Login login) throws SQLException {
+        try (Connection connection = login.open(Store.READ_DEADLINE_MS)) {
+            connection.setNetworkTimeout(Runnable::run, (int) (Store.READ_DEADLINE_MS + Store.ANSWER_GRACE_MS));
+            Map<String, Object> have = catalog(connection);
+            List<String> problems = problems(have);
+            if (!problems.isEmpty()) {
+                throw new Worker.Misconfigured("PostgreSQL schema: " + String.join("; ", problems), null);
+            }
+            List<String> statements = missing(have);
+            if (statements.isEmpty()) {
+                return;
+            }
+            StringBuilder change = new StringBuilder("DO $change$ BEGIN\n");
+            change.append("PERFORM set_config('lock_timeout', '").append(SCHEMA_LOCK_TIMEOUT_MS).append("', true);\n");
+            // A notice to a client that is gone would end the transaction.
+            change.append("PERFORM set_config('client_min_messages', 'error', true);\n");
+            change.append("PERFORM pg_advisory_xact_lock(").append(Store.SCHEMA_LOCK).append(");\n");
+            statements.forEach(each -> change.append("EXECUTE $each$").append(each).append("$each$;\n"));
+            connection.setNetworkTimeout(Runnable::run, (int) Store.WRITE_DEADLINE_MS);
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("SET statement_timeout = 0");
+                statement.setEscapeProcessing(false);
+                statement.execute(change.append("END $change$").toString());
+            }
+        }
+    }
+
+    // ---- ops verify -----------------------------------------------------------------------------
+
+    /**
+     * Computes the chain again from its first row of version 1 on; the rows of older releases before it are counted.
+     * Pages up to the head it saw at its start: one long read would hold up a schema change, and that all appends.
+     */
+    static Map<String, Object> verify(Connection connection) throws SQLException {
+        long head;
+        try (Statement statement = connection.createStatement();
+                ResultSet row = statement.executeQuery("SELECT COALESCE(MAX(id), 0) FROM eventstore")) {
+            row.next();
+            head = row.getLong(1);
+        }
+        String sql = """
+                WITH page AS (
+                    SELECT id, subject, type, source, data, recorded_on, predecessor_hash, hash, hash_version FROM eventstore
+                    WHERE id > ? AND id <= ? ORDER BY id LIMIT %d
+                ), chain AS (
+                    SELECT id, hash, ? OR COALESCE(bool_or(hash_version = 1) OVER (ORDER BY id), false) AS sealed,
+                        hash_version IS DISTINCT FROM 1 OR hash IS DISTINCT FROM %s OR predecessor_hash IS DISTINCT FROM
+                            COALESCE(lag(hash, 1, ?::text) OVER (ORDER BY id), repeat('0', 64)) AS bad
+                    FROM page
+                )
+                SELECT count(*), max(id), (array_agg(hash ORDER BY id DESC))[1], min(id) FILTER (WHERE sealed AND bad),
+                    count(*) FILTER (WHERE sealed)
+                FROM chain""".formatted(VERIFY_PAGE, hashOf("page"));
+        long after = 0;
+        String before = null;
+        String brokenAt = null;
+        long checked = 0;
+        long unchecked = 0;
+        while (true) {
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setLong(1, after);
+                statement.setLong(2, head);
+                statement.setBoolean(3, checked > 0);
+                statement.setString(4, before);
+                try (ResultSet page = statement.executeQuery()) {
+                    page.next();
+                    long rows = page.getLong(1);
+                    checked += page.getLong(5);
+                    unchecked += rows - page.getLong(5);
+                    brokenAt = brokenAt == null ? page.getString(4) : brokenAt;
+                    if (rows < VERIFY_PAGE) {
+                        return ordered("intact", brokenAt == null, "brokenAt", brokenAt, "checked", checked, "unchecked", unchecked);
+                    }
+                    after = page.getLong(2);
+                    before = page.getString(3);
+                }
+            }
+        }
+    }
+
+    private static String quoted(List<String> names) {
+        return "'" + String.join("', '", names) + "'";
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <V> Map<String, V> ordered(Object... pairs) {
+        Map<String, V> out = new LinkedHashMap<>();
+        for (int i = 0; i < pairs.length; i += 2) {
+            out.put((String) pairs[i], (V) pairs[i + 1]);
+        }
+        return out;
+    }
+}

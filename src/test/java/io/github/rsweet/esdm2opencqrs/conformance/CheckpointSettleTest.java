@@ -51,7 +51,7 @@ class CheckpointSettleTest {
         return runner.runCheckpoints(List.of(checkpoint), new LinkedHashMap<>());
     }
 
-    /** Catches the old rule (two equal reads one poll apart), which froze a projection lagging 2 s as empty. */
+    // blueprint-test: C4-5.checkpoint-waits-until-it-settles
     @Test
     void aReadModelThatFillsAfterTwoSecondsDoesNotSettleEmpty() throws Exception {
         fillAfterMillis = 2_000;
@@ -62,7 +62,6 @@ class CheckpointSettleTest {
         assertThat(Observations.canonical(records.getFirst().get("body"))).contains("\"total\":1", "Ship it");
     }
 
-    /** Catches a settle that returns on the first matching read instead of waiting out the quiet window. */
     @Test
     void aSettledAnswerHasBeenQuietForTheWholeWindow() throws Exception {
         fillAfterMillis = 0;

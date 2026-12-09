@@ -1,20 +1,13 @@
 package io.github.rsweet.esdm2opencqrs.model;
 
+import io.github.rsweet.esdm2opencqrs.model.ProcessManager.CommandRef;
+import io.github.rsweet.esdm2opencqrs.model.ProcessManager.EventRef;
+import java.util.List;
+
 /**
- * An ESDM {@code policy}: a stateless reaction that emits a command when an event occurs - the
- * cross-aggregate, often cross-context glue of an event-driven system.
+ * An ESDM {@code policy}: a stateless reaction that sends its commands for each event it handles (proposal 0005).
  *
- * <p>{@code mapping} is the raw {@code esdm-extensions.io/mapping} annotation (proposal 0005): a
- * FEEL context literal saying what the emitted command carries. Empty means the default
- * convention applies, so today's models emit exactly what they emitted before.
+ * @param mapping the text of the mapping, from the config or the annotation; empty is the default convention
  */
 public record Policy(
-        String name,
-        String domain,
-        String handleContext,
-        String handleAggregate,
-        String handleEvent,
-        String emitContext,
-        String emitAggregate,
-        String emitCommand,
-        String mapping) {}
+        String name, String domain, List<EventRef> handles, List<CommandRef> emits, String mapping, List<Query.NamedRule> constraints) {}

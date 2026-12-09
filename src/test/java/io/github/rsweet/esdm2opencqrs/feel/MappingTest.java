@@ -3,7 +3,6 @@ package io.github.rsweet.esdm2opencqrs.feel;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -30,8 +29,8 @@ class MappingTest {
     void bindsValuesAgainstTheHandledEventsFields() {
         Map<String, FeelNode> mapping = Mapping.parse("{ requestId: id, name: customerName }");
 
-        assertThat(Mapping.validate(mapping, List.of("id", "customerName"))).isEmpty();
-        assertThat(Mapping.validate(mapping, List.of("id")))
+        assertThat(Feel.checkMapping(mapping, FeelScope.of(Map.of("id", "string", "customerName", "string")), Map.of())).isEmpty();
+        assertThat(Feel.checkMapping(mapping, FeelScope.of(Map.of("id", "string")), Map.of()))
                 .containsExactly("name: unknown field \"customerName\"");
     }
 
@@ -45,7 +44,7 @@ class MappingTest {
                 .hasMessageContaining("at least one field");
         assertThatThrownBy(() -> Mapping.parse("{ id }"))
                 .isInstanceOf(FeelException.class)
-                .hasMessageContaining("key: expression");
+                .hasMessageContaining("key: value");
         assertThatThrownBy(() -> Mapping.parse("{ id: id, id: product }"))
                 .isInstanceOf(FeelException.class)
                 .hasMessageContaining("twice");

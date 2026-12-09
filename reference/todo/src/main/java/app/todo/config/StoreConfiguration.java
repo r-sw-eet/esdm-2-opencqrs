@@ -1,6 +1,7 @@
 package app.todo.config;
 
 import app.todo.support.Store;
+import com.opencqrs.esdb.client.Marshaller;
 import java.net.URI;
 import java.net.http.HttpClient;
 import org.springframework.beans.factory.annotation.Value;
@@ -18,9 +19,14 @@ public class StoreConfiguration {
         return new Store(URI.create(uri), token, objectMapper);
     }
 
-    /** The framework's command client calls the store through the same bounded HTTP client. */
+    /** The framework's command client calls the store through the same bounded HTTP client, on the v2 API. */
     @Bean
     public HttpClient.Builder esdbHttpClientBuilder() {
         return Store.httpClient();
+    }
+
+    @Bean
+    public Marshaller esdbMarshaller(ObjectMapper objectMapper) {
+        return new Store.FrameworkMarshaller(objectMapper);
     }
 }

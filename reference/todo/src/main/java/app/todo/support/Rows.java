@@ -1,121 +1,139 @@
 package app.todo.support;
 
-import java.util.Optional;
-import java.util.function.BiConsumer;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.UpdateOptions;
+import com.mongodb.client.model.Updates;
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import org.bson.Document;
-import org.springframework.data.mongodb.core.MongoTemplate;
-import org.springframework.data.mongodb.core.query.Criteria;
-import org.springframework.data.mongodb.core.query.Query;
-import org.springframework.data.mongodb.core.query.Update;
+import org.bson.conversions.Bson;
+import tools.jackson.databind.JsonNode;
 
 /**
- * The read store port a projection writes its rows through: one MongoDB collection per read model. Inside
- * {@link #at} every row carries the position of the event that wrote it ({@code _position}), and a write
- * of an older event than the one the row (or its deletion) already holds changes nothing.
+ * The read store port a projection writes its rows through: one MongoDB collection per read model. A write lands only
+ * on a row whose {@code _position} is absent or older, so an event handled again never sets a row back.
  */
-public final class Rows<R> {
+public final class Rows {
 
     public static final String POSITION = "_position";
 
-    /** Where a row's deletion is remembered, so a replayed older event does not bring it back. */
-    public static final String DELETED_SUFFIX = "_deleted";
+    private final ReadModel model;
+    private final MongoCollection<Document> rows;
+    private final MongoCollection<Document> deleted;
+    private final Vocabulary vocabulary;
 
-    private static final ThreadLocal<Long> APPLYING = new ThreadLocal<>();
-
-    private final MongoTemplate mongo;
-    private final Class<R> type;
-    private final BiConsumer<Object, Runnable> vocabulary;
-
-    public Rows(MongoTemplate mongo, Class<R> type) {
-        this(mongo, type, null);
+    public Rows(MongoDatabase database, ReadModel model) {
+        this.model = model;
+        this.rows = database.getCollection(model.collection());
+        this.deleted = database.getCollection(model.deleted());
+        this.vocabulary = model.vocabulary() ? Vocabulary.of(database, model) : null;
     }
 
-    /** The rows of a search index: {@code vocabulary} runs each write (key, write) and settles the index's words with it. */
-    public Rows(MongoTemplate mongo, Class<R> type, BiConsumer<Object, Runnable> vocabulary) {
-        this.mongo = mongo;
-        this.type = type;
-        this.vocabulary = vocabulary;
+    /** States a column of an insert: the value of the event, else the default. */
+    public static void insert(Map<String, Object> columns, String column, Object value, Object otherwise) {
+        columns.put(column, value == null ? otherwise : plain(value));
     }
 
-    /** Applies one event's writes at its position. */
-    public static void at(long position, Runnable apply) {
-        Long outer = APPLYING.get();
-        APPLYING.set(position);
-        try {
-            apply.run();
-        } finally {
-            if (outer == null) {
-                APPLYING.remove();
-            } else {
-                APPLYING.set(outer);
-            }
+    /** States a column of an update; an optional field the event leaves out states nothing. */
+    public static void state(Map<String, Object> columns, String column, Object value) {
+        if (value != null) {
+            columns.put(column, plain(value));
         }
     }
 
-    /** The position of the event being applied on this thread, or null outside a projection. */
-    public static Long applying() {
-        return APPLYING.get();
+    private static Object plain(Object value) {
+        return value instanceof JsonNode node ? Json.value(node) : Numbers.plain(value);
     }
 
-    /** Writes the whole row under its key, unless a newer event already wrote or deleted it. */
-    public void upsert(R row) {
-        Long position = APPLYING.get();
-        if (position == null && vocabulary == null) {
-            mongo.save(row);
+    /** The whole row of the key as of the event at {@code position}; a row that a later event removed stays removed. */
+    public void upsert(Object key, Map<String, Object> columns, long position) {
+        if (removedLater(key, position)) {
             return;
         }
-        Document written = new Document();
-        mongo.getConverter().write(row, written);
-        Object key = written.get("_id");
+        Map<String, Object> whole = new LinkedHashMap<>(columns);
+        whole.put(model.key(), key);
+        Document row = new Document();
+        model.stored().forEach((column, field) -> row.append(field, whole.get(column)));
+        model.reindex(whole).forEach((path, value) -> nest(row, path, value));
+        row.append(POSITION, position);
         settled(key, () -> {
-            if (position == null || !newer(key, position)) {
-                mongo.save(row);
+            if (rows.replaceOne(olderThan(key, position), row).getMatchedCount() == 0) {
+                // Either no row of the key yet, or one at least as new: only the first is written.
+                rows.updateOne(Filters.eq("_id", key), new Document("$setOnInsert", row), new UpdateOptions().upsert(true));
             }
         });
+        // Again, since another worker may have removed it while it was written.
+        removedLater(key, position);
     }
 
-    public void delete(Object key) {
-        settled(key, () -> remove(key));
+    /** Some columns of the row of the key as of the event at {@code position}. */
+    public void update(Object key, Map<String, Object> columns, long position) {
+        Document fields = new Document();
+        columns.forEach((column, value) -> fields.append(model.field(column), value));
+        fields.putAll(model.reindex(columns));
+        fields.append(POSITION, position);
+        settled(key, () -> rows.updateOne(olderThan(key, position), new Document("$set", fields)));
+    }
+
+    /** Removes the row of the key, unless a newer event wrote it, and keeps the position of the delete. */
+    public void delete(Object key, long position) {
+        deleted.updateOne(Filters.eq("_id", key),
+                Updates.combine(Updates.max("position", position), Updates.set("at", Times.now())),
+                new UpdateOptions().upsert(true));
+        settled(key, () -> rows.deleteOne(olderThan(key, position)));
+    }
+
+    // Removed later than this event: a worker may have written the row after the delete and ended, so it goes here.
+    private boolean removedLater(Object key, long position) {
+        Document removed = deleted.find(Filters.eq("_id", key)).first();
+        Object at = removed == null ? null : removed.getOrDefault("position", removed.get(POSITION));
+        if (!(at instanceof Number removedAt) || removedAt.longValue() < position) {
+            return false;
+        }
+        settled(key, () -> rows.deleteOne(olderThan(key, removedAt.longValue())));
+        return true;
     }
 
     private void settled(Object key, Runnable write) {
         if (vocabulary == null) {
             write.run();
         } else {
-            vocabulary.accept(key, write);
+            vocabulary.write(key, write);
         }
     }
 
-    private void remove(Object key) {
-        Long position = APPLYING.get();
-        if (position != null) {
-            if (newer(key, position)) {
-                return;
+    private static Bson olderThan(Object key, long position) {
+        return Filters.and(Filters.eq("_id", key),
+                Filters.or(Filters.exists(POSITION, false), Filters.lt(POSITION, position)));
+    }
+
+    static void nest(Document document, String path, Object value) {
+        int dot = path.indexOf('.');
+        String part = path.substring(0, dot);
+        ((Document) document.computeIfAbsent(part, missing -> new Document())).append(path.substring(dot + 1), value);
+    }
+
+    /** How long a delete is remembered at least, and how often the worker looks for older ones. */
+    public static final long DELETED_KEEP_MS = 86_400_000;
+
+    public static final long DELETED_SWEEP_MS = 3_600_000;
+
+    /** Forgets the deletes no redelivery can ask for any more: old ones, below the stored cursor. */
+    static void forgetDeletes(MongoDatabase database, List<ReadModel> models, Cursor cursor) {
+        for (ReadModel model : models) {
+            // The deletes an earlier release kept had no time: they count from now.
+            database.getCollection(model.deleted()).updateMany(Filters.exists("at", false),
+                    Updates.combine(Updates.rename(POSITION, "position"), Updates.set("at", Times.now())));
+            Long position = cursor.load(model.subscription());
+            if (position != null) {
+                database.getCollection(model.deleted()).deleteMany(Filters.and(
+                        Filters.lt("at", Times.text(Instant.now().minusMillis(DELETED_KEEP_MS))),
+                        Filters.lt("position", position)));
             }
-            mongo.upsert(byKey(key), Update.update(POSITION, position), deleted());
         }
-        mongo.remove(byKey(key), type);
-    }
-
-    public Optional<R> find(Object key) {
-        return Optional.ofNullable(mongo.findById(key, type));
-    }
-
-    // Lanes keep one key's events in order, so a check before the write is enough within one subscription.
-    private boolean newer(Object key, long position) {
-        return later(mongo.findOne(byKey(key), Document.class, mongo.getCollectionName(type)), position)
-                || later(mongo.findOne(byKey(key), Document.class, deleted()), position);
-    }
-
-    private static boolean later(Document stored, long position) {
-        return stored != null && stored.get(POSITION) instanceof Number held && held.longValue() > position;
-    }
-
-    private String deleted() {
-        return mongo.getCollectionName(type) + DELETED_SUFFIX;
-    }
-
-    private static Query byKey(Object key) {
-        return Query.query(Criteria.where("_id").is(key));
     }
 }

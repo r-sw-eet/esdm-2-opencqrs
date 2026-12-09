@@ -1,0 +1,67 @@
+package {{pkg}}.support;
+
+import static {{pkg}}.support.Kit.*;
+
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.data.*;
+import io.opentelemetry.sdk.testing.exporter.*;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
+import java.util.*;
+
+/** The telemetry of the app with exporters in memory. */
+public final class Spans {
+
+    private static final InMemorySpanExporter SPANS = InMemorySpanExporter.create();
+    private static final InMemoryMetricReader METRICS = InMemoryMetricReader.create();
+
+    private Spans() {}
+
+    public static void record() {
+        Telemetry.install(closing(OpenTelemetrySdk.builder()
+                .setTracerProvider(SdkTracerProvider.builder().addSpanProcessor(SimpleSpanProcessor.create(SPANS)).build())
+                .setMeterProvider(SdkMeterProvider.builder().registerMetricReader(METRICS).build()).build()));
+    }
+
+    /** Name, kind, whether it is an error, and the attributes of every span, the correlation ids as a mark. */
+    public static List<Object> spans(String name) throws Exception {
+        until(5_000, () -> SPANS.getFinishedSpanItems().stream().anyMatch(span -> span.getName().startsWith("HTTP")));
+        List<Object> out = new ArrayList<>();
+        for (SpanData span : SPANS.getFinishedSpanItems()) {
+            if (span.getName().startsWith(name)) {
+                Map<String, Object> attributes = new TreeMap<>();
+                span.getAttributes().forEach((key, value) -> attributes.put(key.getKey(), switch (key.getKey()) {
+                    case "correlation_id" -> !String.valueOf(value).isBlank();
+                    default -> value;
+                }));
+                out.add(List.of(span.getName(), span.getKind().name(), span.getStatus().getStatusCode() == StatusCode.ERROR, attributes));
+            }
+        }
+        return out;
+    }
+
+    public static Set<String> names() throws Exception {
+        spans("");
+        Set<String> names = new TreeSet<>();
+        SPANS.getFinishedSpanItems().forEach(span -> names.add(span.getName()));
+        return names;
+    }
+
+    /** Per metric its unit and its points: the labels, and the value or the number of records. */
+    public static Map<String, Object> metrics() {
+        Map<String, Object> out = new TreeMap<>();
+        for (MetricData metric : METRICS.collectAllMetrics()) {
+            List<String> points = new ArrayList<>();
+            for (PointData point : metric.getData().getPoints()) {
+                Map<String, Object> labels = new TreeMap<>();
+                point.getAttributes().forEach((key, value) -> labels.put(key.getKey(), value));
+                points.add(labels + " " + (point instanceof LongPointData counted ? counted.getValue() : ((HistogramPointData) point).getCount()));
+            }
+            out.put(metric.getName(), List.of(metric.getUnit(), points.stream().sorted().toList()));
+        }
+        return out;
+    }
+}

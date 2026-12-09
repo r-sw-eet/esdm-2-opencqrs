@@ -1,6 +1,7 @@
 package app.todo.config;
 
 import app.todo.support.EventSchemas;
+import app.todo.support.Numbers;
 import app.todo.support.Write;
 import com.opencqrs.framework.CqrsFrameworkException;
 import com.opencqrs.framework.serialization.EventData;
@@ -18,17 +19,21 @@ import tools.jackson.databind.ObjectMapper;
 public class NimbusEventDataMarshaller implements EventDataMarshaller {
 
     private final ObjectMapper objectMapper;
+    private final ObjectMapper stated;
     private final EventTypeResolver types;
 
     public NimbusEventDataMarshaller(ObjectMapper objectMapper, EventTypeResolver types) {
         this.objectMapper = objectMapper;
+        // An optional field that is not stated stays out of the event; a stated null is a node of its own.
+        this.stated = objectMapper.rebuild().changeDefaultPropertyInclusion(
+                all -> all.withValueInclusion(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)).build();
         this.types = types;
     }
 
     @Override
     public <E> Map<String, ?> serialize(EventData<E> data) {
         try {
-            Map<?, ?> payload = objectMapper.convertValue(data.payload(), Map.class);
+            Object payload = Numbers.plain(stated.convertValue(data.payload(), Map.class));
             // No writer may store an event its own readers would refuse to decode.
             EventSchemas.check(types.getEventType(data.payload().getClass()), payload);
             Map<?, ?> metaData = objectMapper.convertValue(data.metaData(), Map.class);

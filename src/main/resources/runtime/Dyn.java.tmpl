@@ -2,119 +2,289 @@ package {{pkg}}.support;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Predicate;
+import java.util.function.BiPredicate;
+import java.util.function.DoubleBinaryOperator;
+import java.util.function.UnaryOperator;
 
-/** Runtime of FEEL compiled over untyped values: maps, lists, strings, numbers, booleans. */
+/** FEEL at run time over plain values: null goes through, two types do not compare, and only true is true. */
 public final class Dyn {
 
     private Dyn() {}
 
-    /** Only {@code true} is true; FEEL's null and every other value fail a test. */
+    /** The result of a guard, an invariant or a condition: null is not true. */
     public static boolean truthy(Object value) {
         return Boolean.TRUE.equals(value);
+    }
+
+    public static Object and(Object left, Object right) {
+        if (Boolean.FALSE.equals(left) || Boolean.FALSE.equals(right)) {
+            return false;
+        }
+        return truthy(left) && truthy(right) ? true : null;
+    }
+
+    public static Object or(Object left, Object right) {
+        if (truthy(left) || truthy(right)) {
+            return true;
+        }
+        return Boolean.FALSE.equals(left) && Boolean.FALSE.equals(right) ? false : null;
+    }
+
+    public static Object not(Object value) {
+        return value instanceof Boolean flag ? (Object) !flag : null;
     }
 
     public static Object get(Object target, String property) {
         return target instanceof Map<?, ?> map ? map.get(property) : null;
     }
 
-    /** A bare name inside a list filter: the current item's property, else the outer binding. */
-    public static Object member(Object item, String property, Object outer) {
-        if (item instanceof Map<?, ?> map && map.containsKey(property)) {
-            return map.get(property);
-        }
-        return outer;
-    }
-
-    public static List<Object> list(Object value) {
-        if (value instanceof Collection<?> collection) {
-            return new ArrayList<>(collection);
-        }
-        return value == null ? List.of() : List.of(value);
-    }
-
-    public static List<Object> filter(Object value, Predicate<Object> condition) {
-        List<Object> out = new ArrayList<>();
-        for (Object item : list(value)) {
-            if (condition.test(item)) {
-                out.add(item);
-            }
-        }
-        return out;
-    }
-
-    public static boolean equal(Object left, Object right) {
-        if (left instanceof Number a && right instanceof Number b) {
-            return Double.compare(a.doubleValue(), b.doubleValue()) == 0;
-        }
-        return java.util.Objects.equals(left, right);
-    }
-
-    public static boolean in(Object value, List<Object> candidates) {
-        return candidates.stream().anyMatch(candidate -> equal(value, candidate));
-    }
-
-    public static boolean listContains(Object list, Object element) {
-        return list instanceof Collection<?> collection && collection.stream().anyMatch(item -> equal(item, element));
-    }
-
-    /** Numbers by value, strings by their characters; anything else (null included) is not ordered. */
-    @SuppressWarnings("unchecked")
-    public static Object ordered(String operator, Object left, Object right) {
-        int comparison;
-        if (left instanceof Number a && right instanceof Number b) {
-            comparison = Double.compare(a.doubleValue(), b.doubleValue());
-        } else if (left instanceof String a && right instanceof String b) {
-            comparison = a.compareTo(b);
-        } else {
-            return null;
-        }
-        return switch (operator) {
-            case "<" -> comparison < 0;
-            case "<=" -> comparison <= 0;
-            case ">" -> comparison > 0;
-            default -> comparison >= 0;
+    private static Class<?> kind(Object value) {
+        return switch (value) {
+            case Number ignored -> Number.class;
+            case String ignored -> String.class;
+            case Boolean ignored -> Boolean.class;
+            case Collection<?> ignored -> Collection.class;
+            case Map<?, ?> ignored -> Map.class;
+            default -> value.getClass();
         };
     }
 
-    public static Object count(Object value) {
-        return value instanceof Collection<?> collection ? (long) collection.size() : null;
+    /** Null equals null and nothing else; between two types the answer is null. */
+    public static Object eq(Object left, Object right) {
+        if (left == null || right == null) {
+            return left == right;
+        }
+        return kind(left) == kind(right) ? (Object) same(left, right) : null;
     }
 
-    public static Object sum(Object value) {
-        double total = 0;
-        for (Object item : list(value)) {
-            if (!(item instanceof Number number)) {
-                return null;
+    public static Object ne(Object left, Object right) {
+        return not(eq(left, right));
+    }
+
+    private static boolean same(Object left, Object right) {
+        if (left instanceof Number a && right instanceof Number b) {
+            return a.doubleValue() == b.doubleValue();
+        }
+        if (left instanceof Collection<?> a && right instanceof Collection<?> b) {
+            Iterator<?> other = b.iterator();
+            return a.size() == b.size() && a.stream().allMatch(item -> same(item, other.next()));
+        }
+        if (left instanceof Map<?, ?> a && right instanceof Map<?, ?> b) {
+            return a.size() == b.size()
+                    && a.entrySet().stream().allMatch(entry -> b.containsKey(entry.getKey()) && same(entry.getValue(), b.get(entry.getKey())));
+        }
+        return left == null ? right == null : left.equals(right);
+    }
+
+    // Numbers by value and texts by their characters have an order, nothing else.
+    private static Integer order(Object left, Object right) {
+        if (left instanceof Number a && right instanceof Number b) {
+            return Double.compare(a.doubleValue() + 0.0, b.doubleValue() + 0.0);
+        }
+        return left instanceof String a && right instanceof String b ? (Integer) Values.compare(a, b) : null;
+    }
+
+    public static Object lt(Object left, Object right) {
+        Integer order = order(left, right);
+        return order == null ? null : (Object) (order < 0);
+    }
+
+    public static Object le(Object left, Object right) {
+        Integer order = order(left, right);
+        return order == null ? null : (Object) (order <= 0);
+    }
+
+    public static Object gt(Object left, Object right) {
+        return lt(right, left);
+    }
+
+    public static Object ge(Object left, Object right) {
+        return le(right, left);
+    }
+
+    /** {@code x in [p, q]}: true or false, never null; a null matches a null item only. */
+    public static Object in(Object value, Object... items) {
+        for (Object item : items) {
+            if (truthy(eq(value, item))) {
+                return true;
             }
-            total += number.doubleValue();
+        }
+        return false;
+    }
+
+    public static Object listContains(Object list, Object value) {
+        return list instanceof Collection<?> items ? in(value, items.toArray()) : null;
+    }
+
+    /** True when every item holds, false when one does not, else null. */
+    public static Object every(Object list, UnaryOperator<Object> test) {
+        if (!(list instanceof Collection<?> items)) {
+            return null;
+        }
+        Object all = true;
+        for (Object item : items) {
+            all = and(all, test.apply(item));
+        }
+        return all;
+    }
+
+    public static Object some(Object list, UnaryOperator<Object> test) {
+        if (!(list instanceof Collection<?> items)) {
+            return null;
+        }
+        Object any = false;
+        for (Object item : items) {
+            any = or(any, test.apply(item));
+        }
+        return any;
+    }
+
+    public static Object filter(Object list, UnaryOperator<Object> test) {
+        if (!(list instanceof Collection<?> items)) {
+            return null;
+        }
+        List<Object> kept = new ArrayList<>();
+        for (Object item : items) {
+            if (truthy(test.apply(item))) {
+                kept.add(item);
+            }
+        }
+        return kept;
+    }
+
+    public static Object count(Object list) {
+        return list instanceof Collection<?> items ? (Object) (long) items.size() : null;
+    }
+
+    /** In list order as binary64; the sum of nothing is 0. */
+    public static Object sum(Object list) {
+        if (!(list instanceof Collection<?> items)) {
+            return null;
+        }
+        Object total = 0L;
+        for (Object item : items) {
+            total = add(total, item);
         }
         return total;
     }
 
     public static Object add(Object left, Object right) {
-        if (left instanceof String a && right instanceof String b) {
-            return a + b;
-        }
-        return arithmetic(left, right, '+');
+        return numeric(left, right, (a, b) -> a + b);
     }
 
     public static Object subtract(Object left, Object right) {
-        return arithmetic(left, right, '-');
+        return numeric(left, right, (a, b) -> a - b);
     }
 
     public static Object multiply(Object left, Object right) {
-        return arithmetic(left, right, '*');
+        return numeric(left, right, (a, b) -> a * b);
     }
 
+    /** A zero divisor gives null. */
     public static Object divide(Object left, Object right) {
-        return arithmetic(left, right, '/');
+        return numeric(left, right, (a, b) -> a / b);
     }
 
     public static Object negate(Object value) {
-        return value instanceof Number number ? -number.doubleValue() : null;
+        return value instanceof Number ? subtract(0L, value) : null;
+    }
+
+    private static Object numeric(Object left, Object right, DoubleBinaryOperator compute) {
+        if (!(left instanceof Number a) || !(right instanceof Number b)) {
+            return null;
+        }
+        double result = compute.applyAsDouble(a.doubleValue(), b.doubleValue());
+        if (!Double.isFinite(result)) {
+            return null;
+        }
+        return Numbers.plain(result);
+    }
+
+    private static Object texts(Object left, Object right, BiPredicate<String, String> test) {
+        return left instanceof String a && right instanceof String b ? (Object) test.test(a, b) : null;
+    }
+
+    public static Object startsWith(Object text, Object part) {
+        return texts(text, part, String::startsWith);
+    }
+
+    public static Object endsWith(Object text, Object part) {
+        return texts(text, part, String::endsWith);
+    }
+
+    public static Object contains(Object text, Object part) {
+        return texts(text, part, String::contains);
+    }
+
+    private static Values.Moment moment(Object value) {
+        return value instanceof String text ? Values.moment(text) : null;
+    }
+
+    /** The day of a date or date-time text, in UTC. */
+    public static Object date(Object value) {
+        Values.Moment at = moment(value);
+        return at == null ? null : at.day();
+    }
+
+    /** A date stays a date; a date-time keeps its time of day, in UTC with milliseconds. */
+    public static Object shift(Object value, long days) {
+        Values.Moment at = moment(value);
+        Values.Moment moved = at == null ? null : at.plusDays(days);
+        return moved == null ? null : moved.text();
+    }
+
+    // Two texts of which one is declared as a date or a date-time compare as instants; a date is its midnight in UTC.
+    private static Integer apart(Object left, Object right) {
+        Values.Moment a = moment(left);
+        Values.Moment b = moment(right);
+        return a == null || b == null ? null : (Integer) a.utc().compareTo(b.utc());
+    }
+
+    /** A text that is no date equals the same text only, and has no order. */
+    public static Object eqTime(Object left, Object right) {
+        Integer apart = apart(left, right);
+        return apart == null ? eq(left, right) : (Object) (apart == 0);
+    }
+
+    public static Object neTime(Object left, Object right) {
+        return not(eqTime(left, right));
+    }
+
+    public static Object ltTime(Object left, Object right) {
+        Integer apart = apart(left, right);
+        return apart == null ? null : (Object) (apart < 0);
+    }
+
+    public static Object leTime(Object left, Object right) {
+        Integer apart = apart(left, right);
+        return apart == null ? null : (Object) (apart <= 0);
+    }
+
+    public static Object gtTime(Object left, Object right) {
+        return ltTime(right, left);
+    }
+
+    public static Object geTime(Object left, Object right) {
+        return leTime(right, left);
+    }
+
+    public static Object inTime(Object value, Object... items) {
+        return java.util.Arrays.stream(items).anyMatch(item -> truthy(eqTime(value, item)));
+    }
+
+    public static Object listContainsTime(Object list, Object value) {
+        return list instanceof Collection<?> items ? inTime(value, items.toArray()) : null;
+    }
+
+    public static Object today() {
+        return Times.now().substring(0, 10);
+    }
+
+    public static Object now() {
+        return Times.now();
     }
 
     // ---- into typed command fields --------------------------------------------
@@ -140,36 +310,8 @@ public final class Dyn {
         return value instanceof List<?> list ? (List<T>) list : null;
     }
 
-    /** A FEEL context literal: alternating keys and values, in source order. */
-    public static Map<String, Object> context(Object... entries) {
-        Map<String, Object> context = new java.util.LinkedHashMap<>();
-        for (int i = 0; i + 1 < entries.length; i += 2) {
-            context.put((String) entries[i], entries[i + 1]);
-        }
-        return context;
-    }
-
     @SuppressWarnings("unchecked")
     public static Map<String, Object> asMap(Object value) {
         return value instanceof Map<?, ?> map ? (Map<String, Object>) map : null;
-    }
-
-    private static Object arithmetic(Object left, Object right, char operator) {
-        if (!(left instanceof Number a) || !(right instanceof Number b)) {
-            return null;
-        }
-        double x = a.doubleValue();
-        double y = b.doubleValue();
-        double result = switch (operator) {
-            case '+' -> x + y;
-            case '-' -> x - y;
-            case '*' -> x * y;
-            default -> y == 0 ? Double.NaN : x / y;
-        };
-        if (Double.isNaN(result)) {
-            return null;
-        }
-        // Whole results stay integers, so a mapped integer field gets an integer.
-        return result == Math.rint(result) && Math.abs(result) < 9.0e15 ? (Object) (long) result : (Object) result;
     }
 }

@@ -1,18 +1,14 @@
 package io.github.rsweet.esdm2opencqrs.adapter.opencqrs;
 
 import io.github.rsweet.esdm2opencqrs.adapter.GeneratedProject;
-import io.github.rsweet.esdm2opencqrs.feel.ContextLiteral;
-import io.github.rsweet.esdm2opencqrs.feel.Feel;
 import io.github.rsweet.esdm2opencqrs.feel.FeelNode;
-import io.github.rsweet.esdm2opencqrs.model.Aggregate;
-import io.github.rsweet.esdm2opencqrs.model.Command;
 import io.github.rsweet.esdm2opencqrs.model.Event;
 import io.github.rsweet.esdm2opencqrs.model.EventHandler;
 import io.github.rsweet.esdm2opencqrs.model.ExternalSystem;
-import io.github.rsweet.esdm2opencqrs.model.Field;
 import io.github.rsweet.esdm2opencqrs.model.Model;
-import io.github.rsweet.esdm2opencqrs.model.ProcessManager;
 import io.github.rsweet.esdm2opencqrs.model.Wiring;
+import io.github.rsweet.esdm2opencqrs.plan.CompiledRule;
+import io.github.rsweet.esdm2opencqrs.plan.WiringPlan;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -28,114 +24,24 @@ final class ExternalEmitter {
 
     private ExternalEmitter() {}
 
-    /** One call a handler's side effect makes. */
-    record HandlerCall(String system, String capability) {}
-
     static void emit(GeneratedProject project, Model model, String basePackage, Wiring wiring) {
-        validate(model, wiring);
+        WiringPlan plan = WiringPlan.of(model, wiring);
         if (wiring.isEmpty()) {
             return;
         }
-        OpenCqrsAdapter.emitRuntime(project, basePackage, "Dyn", "External");
-        emitCalls(project, model, basePackage, wiring);
-        for (EventHandler handler : model.eventHandlers()) {
-            List<HandlerCall> calls = handlerCalls(model, wiring, handler);
-            if (!calls.isEmpty()) {
-                emitHandler(project, model, basePackage, handler, calls);
-            }
-        }
+        OpenCqrsAdapter.emitRuntime(project, basePackage, "Dyn", "Numbers", "External");
+        emitCalls(project, model, basePackage, wiring, plan);
+        plan.handlers().forEach(handler -> emitHandler(project, model, basePackage, handler));
         if (!wiring.inbound().isEmpty()) {
-            emitRoutes(project, model, basePackage, wiring);
+            emitRoutes(project, basePackage, wiring, plan);
         }
-    }
-
-    /** The 0010 lint errors that would make the emitted code wrong rather than incomplete. */
-    static void validate(Model model, Wiring wiring) {
-        List<String> errors = new ArrayList<>(wiring.misplaced());
-        wiring.outbound().forEach((name, outbound) -> {
-            ExternalSystem system = model.externalSystem(name);
-            if (system == null) {
-                errors.add("outbound/" + name + ".yaml: no external-system " + name + " in the model");
-                return;
-            }
-            if (!system.allowsOutbound()) {
-                errors.add("outbound/" + name + ".yaml: " + name + " is " + system.direction());
-            }
-            for (Wiring.Call call : outbound.calls().values()) {
-                if (!system.capabilities().contains(call.capability())) {
-                    errors.add("outbound/" + name + ".yaml: " + call.capability() + " is no capability of " + name);
-                }
-                for (Wiring.BodyField field : call.body()) {
-                    if (field.from() == null && field.value() == null) {
-                        errors.add("outbound/" + name + ".yaml " + call.capability() + ": body field " + field.name()
-                                + " needs from or value");
-                    }
-                }
-            }
-        });
-        wiring.inbound().forEach((name, inbound) -> {
-            ExternalSystem system = model.externalSystem(name);
-            if (system == null) {
-                errors.add("inbound/" + name + ".yaml: no external-system " + name + " in the model");
-                return;
-            }
-            if (!system.allowsInbound()) {
-                errors.add("inbound/" + name + ".yaml: " + name + " is " + system.direction());
-            }
-            for (Wiring.Route route : inbound.routes().values()) {
-                if (!system.capabilities().contains(route.capability())) {
-                    errors.add("inbound/" + name + ".yaml: capability " + route.capability() + " is none of " + name);
-                }
-                if (route.tokenEnv() == null) {
-                    errors.add("inbound/" + name + ".yaml " + route.name() + ": the route has no token");
-                }
-                if (route.tokenKind().equals("hmac") && route.tokenHeader() == null) {
-                    errors.add("inbound/" + name + ".yaml " + route.name() + ": an hmac token needs a header");
-                }
-                if (target(model, route) == null) {
-                    errors.add("inbound/" + name + ".yaml " + route.name() + ": no command " + route.commandName());
-                }
-            }
-        });
-        if (!errors.isEmpty()) {
-            throw new IllegalStateException("0010 wiring:\n  " + String.join("\n  ", errors));
-        }
-    }
-
-    /** The capability a side effect runs: the system's only call, else the one its rule names. */
-    static List<HandlerCall> handlerCalls(Model model, Wiring wiring, EventHandler handler) {
-        List<HandlerCall> out = new ArrayList<>();
-        for (EventHandler.SideEffect effect : handler.sideEffects()) {
-            if (!"external-call".equals(effect.type())) {
-                continue;
-            }
-            Wiring.Outbound outbound = wiring.outbound().get(effect.externalSystem());
-            if (outbound == null) {
-                ExternalSystem system = model.externalSystem(effect.externalSystem());
-                if (system != null && system.capabilities().size() == 1) {
-                    out.add(new HandlerCall(effect.externalSystem(), system.capabilities().get(0)));
-                }
-                continue;
-            }
-            List<String> calls = List.copyOf(outbound.calls().keySet());
-            String rule = effect.rule() == null ? "" : effect.rule();
-            List<String> named = calls.size() == 1
-                    ? calls
-                    : calls.stream().filter(c -> rule.contains(c) || rule.contains(c.replace('-', ' '))).toList();
-            if (named.size() != 1) {
-                throw new IllegalStateException("0010: event handler " + handler.name()
-                        + ": cannot tell which call of " + effect.externalSystem() + " its side effect makes");
-            }
-            out.add(new HandlerCall(effect.externalSystem(), named.get(0)));
-        }
-        return out;
     }
 
     static String method(String system, String capability) {
         return Naming.memberName(system + "-" + capability);
     }
 
-    private static void emitCalls(GeneratedProject project, Model model, String basePackage, Wiring wiring) {
+    private static void emitCalls(GeneratedProject project, Model model, String basePackage, Wiring wiring, WiringPlan plan) {
         String pkg = basePackage + ".external";
         String dyn = basePackage + ".support.Dyn";
         FeelDyn values = new FeelDyn(basePackage, root -> switch (root) {
@@ -183,9 +89,11 @@ final class ExternalEmitter {
                 lines.add("    /** " + system.name() + " " + capability + ": " + call.method() + " " + call.path() + ". */");
                 lines.add("    public static int " + name + "(Map<String, Object> event, Map<String, Object> command,"
                             + " String idempotencyKey) {");
-                lines.add("        Map<String, Object> body = new LinkedHashMap<>();");
+                if (!bodiless(call)) {
+                    lines.add("        Map<String, Object> body = new LinkedHashMap<>();");
+                }
                 for (Wiring.BodyField field : call.body()) {
-                    String raw = field.from() != null ? values.value(Feel.parse(field.from())) : literal(field.value());
+                    String raw = field.from() != null ? values.value(plan.call(system.name(), capability).body().get(field.name())) : literal(field.value());
                     lines.add("        body.put(" + Q.string(field.name()) + ", " + typed(dyn, field.type(), raw) + ");");
                 }
                 String auth = outbound.authKind() == null || outbound.authKind().equals("none") || outbound.authEnv() == null
@@ -194,14 +102,38 @@ final class ExternalEmitter {
                                 + (outbound.authHeader() == null ? "null" : Q.string(outbound.authHeader())) + ")";
                 lines.add("        return External.send(new External.Call(" + Q.string(system.name()) + ", " + Q.string(capability)
                         + ", " + Q.string(call.method()) + ",");
-                lines.add("                External.baseUrl(" + Q.string(outbound.baseUrlEnv()) + ", "
-                        + Q.string(outbound.literalBaseUrl()) + ") + " + Q.string(call.path()) + ",");
-                lines.add("                " + auth + ", " + call.retryTimes() + ", " + call.backoffMillis() + "L), body, idempotencyKey);");
+                lines.add("                " + Q.string(call.path()) + ", External.baseUrl(" + Q.string(outbound.baseUrlEnv()) + ", "
+                        + Q.string(outbound.literalBaseUrl()) + ") + " + filledPath(call, plan.call(system.name(), capability).params(), dyn, values) + ", " + Q.string(outbound.baseUrlEnv()) + ",");
+                lines.add("                " + auth + ", " + call.retryTimes() + ", " + call.backoffMillis() + "L, " + call.logResponse() + "), "
+                        + (bodiless(call) ? "null" : "body") + ", idempotencyKey);");
                 lines.add("    }");
             }
         }
         lines.add("}");
         project.add(Naming.sourcePath(pkg, "ExternalCalls"), String.join("\n", lines) + "\n");
+    }
+
+    private static boolean bodiless(Wiring.Call call) {
+        return List.of("GET", "HEAD").contains(call.method());
+    }
+
+    /** The path with every hole filled by one encoded segment. */
+    private static String filledPath(Wiring.Call call, Map<String, FeelNode> nodes, String dyn, FeelDyn values) {
+        List<String> parts = new ArrayList<>();
+        int at = 0;
+        java.util.regex.Matcher holes = java.util.regex.Pattern.compile("\\{([^{}]+)}").matcher(call.path());
+        while (holes.find()) {
+            Wiring.BodyField value = call.params().stream().filter(each -> each.name().equals(holes.group(1))).findFirst()
+                    .orElseThrow(() -> new IllegalStateException("0010: the path " + call.path() + " has the hole {" + holes.group(1) + "} without an entry in params"));
+            parts.add(Q.string(call.path().substring(at, holes.start())));
+            String raw = value.from() != null ? values.value(nodes.get(value.name())) : literal(value.value());
+            parts.add("External.segment(" + Q.string(value.name()) + ", " + typed(dyn, value.type(), raw) + ")");
+            at = holes.end();
+        }
+        if (parts.isEmpty() || at < call.path().length()) {
+            parts.add(Q.string(call.path().substring(at)));
+        }
+        return String.join(" + ", parts);
     }
 
     private static String literal(Object value) {
@@ -222,33 +154,23 @@ final class ExternalEmitter {
             case "integer" -> dyn + ".asLong(" + raw + ")";
             case "number" -> dyn + ".asDouble(" + raw + ")";
             case "boolean" -> dyn + ".asBoolean(" + raw + ")";
-            case "string" -> "java.util.Objects.toString(" + raw + ", \"\")";
+            case "string" -> "java.util.Objects.toString(" + raw + ", null)";
             default -> raw;
         };
     }
 
     private static void emitHandler(
-            GeneratedProject project, Model model, String basePackage, EventHandler handler, List<HandlerCall> calls) {
+            GeneratedProject project, Model model, String basePackage, WiringPlan.Handler plan) {
+        EventHandler handler = plan.handler();
         String pkg = basePackage + ".external";
         String type = Naming.typeName(handler.name()) + "Handler";
         List<String> imports = new ArrayList<>();
-        List<String> body = new ArrayList<>();
         List<String> types = new ArrayList<>();
-        for (ProcessManager.EventRef ref : handler.handles()) {
-            Aggregate aggregate = model.aggregate(ref.boundedContext(), ref.aggregate());
-            Event event = aggregate == null ? null : aggregate.event(ref.event());
-            if (event == null) {
-                throw new IllegalStateException("event handler " + handler.name() + " handles an unknown event " + ref.event());
-            }
+        for (Event event : plan.events()) {
             String eventType = Naming.typeName(event.name()) + "Event";
             imports.add(basePackage + ".write." + Naming.packageSegment(event.boundedContext()) + "."
                     + Naming.packageSegment(event.aggregate()) + ".events." + eventType);
             types.add("            Map.entry(" + Q.string(event.type()) + ", " + eventType + ".class)");
-            body.add("            case " + eventType + " stored -> {");
-            for (Field field : event.data().fields()) {
-                body.add("                data.put(" + Q.string(field.name()) + ", stored." + Naming.memberName(field.name()) + "());");
-            }
-            body.add("            }");
         }
         List<String> lines = new ArrayList<>();
         lines.add("package " + pkg + ";");
@@ -256,7 +178,6 @@ final class ExternalEmitter {
         imports.stream().distinct().sorted().forEach(i -> lines.add("import " + i + ";"));
         lines.add("import " + basePackage + ".support.External;");
         lines.add("import " + basePackage + ".support.Subscription;");
-        lines.add("import java.util.LinkedHashMap;");
         lines.add("import java.util.List;");
         lines.add("import java.util.Map;");
         lines.add("import org.springframework.stereotype.Component;");
@@ -296,19 +217,21 @@ final class ExternalEmitter {
         lines.add("");
         lines.add("    @Override");
         lines.add("    public void handle(Object event, Subscription.Event raw) {");
-        lines.add("        Map<String, Object> data = new LinkedHashMap<>();");
-        lines.add("        switch (event) {");
-        lines.addAll(body);
-        lines.add("            default -> {}");
-        lines.add("        }");
-        lines.add("        send(data, raw.id());");
+        lines.add("        send(raw.payload(), raw.id());");
         lines.add("    }");
         lines.add("");
         lines.add("    /** Each call carries its causation as idempotency key; a failure goes to the subscription's rule. */");
         lines.add("    public void send(Map<String, Object> data, String eventId) {");
+        FeelDyn rules = new FeelDyn(basePackage, root -> basePackage + ".support.Dyn.get(data, " + Q.string(root) + ")");
+        for (CompiledRule constraint : plan.constraints()) {
+            lines.add("        if (!" + rules.test(constraint.node()) + ") {");
+            lines.add("            External.skipped(" + Q.string(handler.name()) + ", eventId, " + Q.string(constraint.name()) + ");");
+            lines.add("            return;");
+            lines.add("        }");
+        }
         lines.add("        List<External.Effect> effects = List.of(");
         List<String> effects = new ArrayList<>();
-        for (HandlerCall call : calls) {
+        for (WiringPlan.CallRef call : plan.calls()) {
             effects.add("                key -> ExternalCalls." + method(call.system(), call.capability()) + "(data, Map.of(), key)");
         }
         lines.add(String.join(",\n", effects) + ");");
@@ -318,161 +241,106 @@ final class ExternalEmitter {
         project.add(Naming.sourcePath(pkg, type), String.join("\n", lines) + "\n");
     }
 
-    record Target(Aggregate aggregate, Command command) {}
-
-    static Target target(Model model, Wiring.Route route) {
-        Aggregate aggregate = model.aggregate(route.commandContext(), route.commandAggregate());
-        Command command = aggregate == null ? null : aggregate.command(route.commandName());
-        return command == null ? null : new Target(aggregate, command);
-    }
-
-    private static void emitRoutes(GeneratedProject project, Model model, String basePackage, Wiring wiring) {
+    private static void emitRoutes(GeneratedProject project, String basePackage, Wiring wiring, WiringPlan plan) {
         String pkg = basePackage + ".external";
         String dyn = basePackage + ".support.Dyn";
         boolean anyIdempotent = wiring.inbound().values().stream()
                 .flatMap(i -> i.routes().values().stream())
                 .anyMatch(Wiring.Route::idempotent);
-        List<String> imports = new ArrayList<>();
+        Set<String> imports = new java.util.TreeSet<>();
+        Map<String, String> senders = new java.util.TreeMap<>();
         List<String> body = new ArrayList<>();
-        FeelDyn payloads = new FeelDyn(basePackage, root -> dyn + ".get((Object) body, " + Q.string(root) + ")");
+        FeelDyn payloads = new FeelDyn(basePackage, root -> dyn + ".get(body, " + Q.string(root) + ")");
         for (Wiring.Inbound inbound : wiring.inbound().values()) {
             for (Wiring.Route route : inbound.routes().values()) {
-                Target target = target(model, route);
-                String commandType = Naming.typeName(target.command().name()) + "Command";
-                imports.add(basePackage + ".write." + Naming.packageSegment(target.aggregate().boundedContext()) + "."
-                        + Naming.packageSegment(target.aggregate().name()) + ".commands." + commandType);
-                Map<String, Object> mapping = ContextLiteral.parse(route.payload());
+                WiringPlan.Route target = plan.route(inbound.system(), route.name());
+                String senderType = Naming.typeName(target.aggregate().name()) + "Commands";
+                String sender = Naming.memberName(target.aggregate().name()) + "Commands";
+                imports.add(OpenCqrsAdapter.writePackage(basePackage, target.aggregate()) + "." + senderType);
+                senders.put(sender, senderType);
+                body.add("");
                 body.add("    /** " + inbound.system() + " " + route.capability() + ": one route, one command; the outside never writes an event. */");
                 body.add("    @PostMapping(" + Q.string(route.path()) + ")");
                 body.add("    public ResponseEntity<Object> " + Naming.memberName(inbound.system() + "-" + route.name()) + "(");
-                body.add("            @RequestBody(required = false) byte[] raw,");
+                body.add("            HttpServletRequest request,");
                 body.add("            @RequestHeader(name = " + Q.string(route.tokenKind().equals("bearer") ? "Authorization" : route.tokenHeader())
-                        + ", required = false) String token,");
-                body.add("            @RequestHeader(name = CORRELATION_HEADER, required = false) String correlationId) {");
-                body.add("        byte[] bytes = raw == null ? new byte[0] : raw;");
+                        + ", required = false) String token) {");
+                body.add("        byte[] bytes = Body.read(request);");
                 body.add("        if (!External.signatureOk(" + Q.string(route.tokenKind()) + ", " + Q.string(route.tokenEnv())
                         + ", token, bytes)) {");
                 body.add("            return ResponseEntity.status(401).body(new ApiError(\"UNAUTHORIZED\", \"bad or missing token\", Map.of(\"errorCode\", \"UNAUTHORIZED\")));");
                 body.add("        }");
-                body.add("        Map<String, Object> body = object(bytes);");
-                body.add("        if (body == null) {");
-                body.add("            return ResponseEntity.badRequest().body(new ApiError(\"INVALID_INPUT\", \"the body must be a JSON object\", Map.of(\"errorCode\", \"INVALID_INPUT\")));");
+                body.add("        Object body = Body.parse(request, bytes);");
+                body.add("        if (!(body instanceof Map)) {");
+                body.add("            throw Errors.invalidInput(\"the body must be a JSON object\");");
                 body.add("        }");
                 if (route.idempotent()) {
                     body.add("        String key = External.fingerprint(" + Q.string(route.path()) + ", bytes);");
-                    body.add("        Document seen = seen(key);");
-                    body.add("        if (seen != null) {");
-                    body.add("            return ResponseEntity.status(" + route.answerStatus() + ").body(seen.get(\"answer\"));");
+                    body.add("        Object earlier = seen(key);");
+                    body.add("        if (earlier != null) {");
+                    body.add("            return ResponseEntity.status(" + route.answerStatus() + ").body(earlier);");
                     body.add("        }");
                 }
                 body.add("        Map<String, Object> data = new LinkedHashMap<>();");
-                for (Map.Entry<String, Object> entry : mapping.entrySet()) {
-                    if (!(entry.getValue() instanceof FeelNode node)) {
-                        throw new IllegalStateException(route.name() + ": payload entry " + entry.getKey() + " is a nested context");
-                    }
-                    body.add("        data.put(" + Q.string(entry.getKey()) + ", " + payloads.value(node) + ");");
-                }
-                List<String> arguments = new ArrayList<>();
-                for (Field field : OpenCqrsAdapter.commandFields(target.aggregate(), target.command())) {
-                    String value = "data.get(" + Q.string(field.name()) + ")";
-                    if (field.name().equals(target.aggregate().identityField())) {
-                        arguments.add("data.get(" + Q.string(field.name()) + ") != null ? " + ProcessManagerEmitter.convert(dyn, field, value)
-                                + " : Write.newId()");
-                    } else {
-                        arguments.add(ProcessManagerEmitter.convert(dyn, field, value));
-                    }
-                }
-                String dispatch = "commandRouter.send(toSend, meta)";
-                body.add("        " + commandType + " toSend = new " + commandType + "(" + String.join(", ", arguments) + ");");
-                body.add("        Map<String, Object> meta = metaData(correlationId);");
-                body.add("        Object id = " + BoundaryEmitter.routed(basePackage, model, target.aggregate(), target.command(), dispatch) + ";");
-                body.add("        Map<String, Object> answer = new LinkedHashMap<>();");
-                body.add("        answer.put(\"id\", id);");
+                target.payload().forEach((field, node) -> body.add("        data.put(" + Q.string(field) + ", " + payloads.value(node) + ");"));
+                body.add("        Map<String, Object> answer = Map.of(\"id\", " + sender + ".run" + Naming.typeName(target.command().name())
+                        + "(new Write.Outside(EventSchemas.mapped(" + Q.string(OpenCqrsAdapter.commandType(target.command())) + ", data)), " + (route.idempotent() ? "Write.requested(External.inboundCausation(key))" : "Write.requested()") + "));");
                 if (route.idempotent()) {
                     body.add("        remember(key, answer);");
                 }
                 body.add("        return ResponseEntity.status(" + route.answerStatus() + ").body(answer);");
                 body.add("    }");
-                body.add("");
             }
+        }
+        for (String support : List.of("ApiError", "Body", "Errors", "EventSchemas", "External", "Write")) {
+            imports.add(basePackage + ".support." + support);
+        }
+        imports.addAll(List.of("java.util.LinkedHashMap", "java.util.Map", "org.springframework.http.ResponseEntity",
+                "jakarta.servlet.http.HttpServletRequest", "org.springframework.web.bind.annotation.PostMapping",
+                "org.springframework.web.bind.annotation.RequestHeader", "org.springframework.web.bind.annotation.RestController"));
+        if (anyIdempotent) {
+            imports.addAll(List.of("com.mongodb.client.model.UpdateOptions", "org.bson.Document",
+                    "org.springframework.data.mongodb.core.MongoTemplate"));
         }
         List<String> lines = new ArrayList<>();
         lines.add("package " + pkg + ";");
         lines.add("");
-        imports.stream().distinct().sorted().forEach(i -> lines.add("import " + i + ";"));
-        lines.add("import " + basePackage + ".support.ApiError;");
-        lines.add("import " + basePackage + ".support.Write;");
-        lines.add("import " + basePackage + ".support.External;");
-        lines.add("import com.opencqrs.framework.command.CommandRouter;");
-        lines.add("import java.util.LinkedHashMap;");
-        lines.add("import java.util.Map;");
-        lines.add("import java.util.UUID;");
-        if (anyIdempotent) {
-            lines.add("import org.bson.Document;");
-            lines.add("import org.springframework.data.mongodb.core.MongoTemplate;");
-        }
-        lines.add("import org.springframework.http.ResponseEntity;");
-        lines.add("import org.springframework.web.bind.annotation.PostMapping;");
-        lines.add("import org.springframework.web.bind.annotation.RequestBody;");
-        lines.add("import org.springframework.web.bind.annotation.RequestHeader;");
-        lines.add("import org.springframework.web.bind.annotation.RestController;");
-        lines.add("import tools.jackson.databind.ObjectMapper;");
+        imports.forEach(i -> lines.add("import " + i + ";"));
         lines.add("");
         lines.add("/** The inbound webhooks (proposal 0010 section 4): token first, then the payload mapping, then one command. */");
         lines.add("@RestController");
         lines.add("public class WebhookController {");
         lines.add("");
-        lines.add("    private static final String CORRELATION_HEADER = \"X-Correlation-ID\";");
+        List<String> parameters = new ArrayList<>();
+        senders.forEach((sender, senderType) -> parameters.add(senderType + " " + sender));
         if (anyIdempotent) {
-            lines.add("    private static final String CALLS = \"inbound_calls\";");
-            lines.add("    // Where the calls were kept before the family names; moved once at boot.");
-            lines.add("    private static final String FORMER_CALLS = \"webhook_calls\";");
+            parameters.add("MongoTemplate mongo");
         }
+        parameters.forEach(parameter -> lines.add("    private final " + parameter + ";"));
         lines.add("");
-        lines.add("    private final CommandRouter commandRouter;");
-        lines.add("    private final ObjectMapper objectMapper;");
-        if (anyIdempotent) {
-            lines.add("    private final MongoTemplate mongo;");
-        }
-        lines.add("");
-        lines.add("    public WebhookController(CommandRouter commandRouter, ObjectMapper objectMapper"
-                + (anyIdempotent ? ", MongoTemplate mongo" : "") + ") {");
-        lines.add("        this.commandRouter = commandRouter;");
-        lines.add("        this.objectMapper = objectMapper;");
-        if (anyIdempotent) {
-            lines.add("        this.mongo = mongo;");
-            lines.add("        if (mongo.collectionExists(FORMER_CALLS) && !mongo.collectionExists(CALLS)) {");
-            lines.add("            mongo.getCollection(FORMER_CALLS).renameCollection(");
-            lines.add("                    new com.mongodb.MongoNamespace(mongo.getDb().getName(), CALLS));");
-            lines.add("        }");
-        }
+        lines.add("    public WebhookController(" + String.join(", ", parameters) + ") {");
+        parameters.stream().map(parameter -> parameter.substring(parameter.indexOf(' ') + 1))
+                .forEach(name -> lines.add("        this." + name + " = " + name + ";"));
         lines.add("    }");
-        lines.add("");
         lines.addAll(body);
         if (anyIdempotent) {
-            lines.add("    /** The answer an earlier delivery of the same call got, or null. */");
-            lines.add("    private Document seen(String key) {");
-            lines.add("        return mongo.findById(key, Document.class, CALLS);");
+            lines.add("");
+            lines.add("    /** The answer an identical earlier call got, or null; calls of older releases are kept under the second name. */");
+            lines.add("    private Object seen(String key) {");
+            lines.add("        for (String calls : new String[] {\"inbound_calls\", \"webhook_calls\"}) {");
+            lines.add("            Document call = mongo.getDb().getCollection(calls).find(new Document(\"_id\", key)).first();");
+            lines.add("            if (call != null) {");
+            lines.add("                return call.get(\"answer\");");
+            lines.add("            }");
+            lines.add("        }");
+            lines.add("        return null;");
             lines.add("    }");
             lines.add("");
-            lines.add("    private void remember(String key, Object answer) {");
-            lines.add("        mongo.save(new Document(\"_id\", key).append(\"answer\", answer), CALLS);");
+            lines.add("    private void remember(String key, Map<String, Object> answer) {");
+            lines.add("        mongo.getDb().getCollection(\"inbound_calls\").updateOne(new Document(\"_id\", key),");
+            lines.add("                new Document(\"$setOnInsert\", new Document(\"answer\", new Document(answer))), new UpdateOptions().upsert(true));");
             lines.add("    }");
-            lines.add("");
         }
-        lines.add("    @SuppressWarnings(\"unchecked\")");
-        lines.add("    private Map<String, Object> object(byte[] bytes) {");
-        lines.add("        try {");
-        lines.add("            Object parsed = bytes.length == 0 ? Map.of() : objectMapper.readValue(bytes, Object.class);");
-        lines.add("            return parsed instanceof Map<?, ?> map ? (Map<String, Object>) map : null;");
-        lines.add("        } catch (RuntimeException e) {");
-        lines.add("            return null;");
-        lines.add("        }");
-        lines.add("    }");
-        lines.add("");
-        lines.add("    private static Map<String, Object> metaData(String correlationId) {");
-        lines.add("        return Map.of(\"correlationid\", correlationId == null ? UUID.randomUUID().toString() : correlationId);");
-        lines.add("    }");
         lines.add("}");
         project.add(Naming.sourcePath(pkg, "WebhookController"), String.join("\n", lines) + "\n");
     }

@@ -3,7 +3,7 @@ package io.github.rsweet.esdm2opencqrs.adapter.opencqrs;
 import java.util.List;
 import java.util.Map;
 
-/** Minimal JSON writer for the emitted 0004 catalog - no dependency, stable key order. */
+/** Minimal JSON writer for the emitted 1003 catalog - no dependency, stable key order. */
 public final class Json {
 
     private Json() {}
@@ -12,6 +12,11 @@ public final class Json {
         StringBuilder out = new StringBuilder();
         render(value, out, 0);
         return out.append('\n').toString();
+    }
+
+    /** The same in one line: a line break inside a text is escaped, so every other one is layout. */
+    static String line(Object value) {
+        return write(value).replaceAll("\\n *", "");
     }
 
     private static void render(Object value, StringBuilder out, int depth) {

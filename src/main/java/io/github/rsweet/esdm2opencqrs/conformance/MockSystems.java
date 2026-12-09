@@ -36,8 +36,11 @@ final class MockSystems {
         MockSystems mock = new MockSystems(server, wiring);
         server.createContext("/", exchange -> {
             exchange.getRequestBody().readAllBytes();
-            int status = mock.answer(exchange.getRequestMethod(), exchange.getRequestURI().getPath());
-            byte[] body = ("{\"status\":" + status + "}").getBytes(StandardCharsets.UTF_8);
+            String path = exchange.getRequestURI().getPath();
+            boolean counts = path.startsWith("/mock/");
+            int status = counts ? 200 : mock.answer(exchange.getRequestMethod(), path);
+            Object answer = counts ? mock.calls(path.substring("/mock/".length())) : Map.of("status", status);
+            byte[] body = Observations.canonical(answer).getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(status, body.length);
             exchange.getResponseBody().write(body);

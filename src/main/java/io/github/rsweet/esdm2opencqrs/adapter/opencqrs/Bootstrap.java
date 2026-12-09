@@ -150,11 +150,63 @@ final class Bootstrap {
 
     static String compose() {
         return """
-                # Generated stack: eventstore (EventSourcingDB + UI), readstore (MongoDB read models),
-                # api (HTTP: commands, queries, health, dev) and worker (subscriptions), one image in two roles.
+                # Generated stack: eventstore (EventSourcingDB), readstore (MongoDB read models),
+                # api (HTTP: commands, queries, health) and worker (subscriptions), one image in two roles.
+                {{deploy}}
                 services:
                   eventstore:
                     image: thenativeweb/eventsourcingdb:1.3.0
+                    command:
+                      - run
+                      - --api-token=${ESDB_API_TOKEN:-}
+                      - --data-directory=/var/lib/esdb
+                      - --http-enabled
+                      - --https-enabled=false
+                    # kept across a restart of this container: a cursor is never ahead of the store it points into
+                    volumes:
+                      - esdb-data:/var/lib/esdb
+                    restart: unless-stopped
+                    healthcheck:
+                      test: ["CMD", "eventsourcingdb", "diagnostics", "--url", "http://localhost:3000", "--api-token", "${ESDB_API_TOKEN:-}"]
+                      # every second while it starts, every 30 s once it answers (Docker Engine 25 or later)
+                      interval: 30s
+                      timeout: 5s
+                      retries: 3
+                      start_period: 120s
+                      start_interval: 1s
+                    # compose starts nothing without this variable; ${NAME:?} would stop the local stack too
+                    secrets: [eventstore]
+
+                """
+                .replace("{{deploy}}", deployNote("ESDB_API_TOKEN"))
+                + readStoreService()
+                + appServices("eventstore", List.of(
+                        "ESDB_URL: \"http://eventstore:3000\"",
+                        "ESDB_API_TOKEN: \"${ESDB_API_TOKEN:-}\""))
+                + """
+                volumes:
+                  esdb-data:
+                  mongo-data:
+
+                """
+                + secrets("ESDB_API_TOKEN");
+    }
+
+    static String deployNote(String secret) {
+        return """
+                #
+                # To deploy: `docker compose -f compose.yaml up -d` with {{secret}} in the environment or in a file .env.
+                # It publishes the api only. The readstore has no login: whoever is in this compose network can read and write it."""
+                .replace("{{secret}}", secret);
+    }
+
+    static String secrets(String name) {
+        return "secrets:\n  eventstore:\n    environment: " + name + "\n";
+    }
+
+    /** What local work adds to the compose file: a known secret, the ports of the stores and the domain console. */
+    static String composeOverride() {
+        return composeOverride("""
                     command:
                       - run
                       - --api-token={{token}}
@@ -162,40 +214,45 @@ final class Bootstrap {
                       - --http-enabled
                       - --https-enabled=false
                       - --with-ui
-                    ports:
-                      - "3000:3000"
-                    # kept across a restart of this container: a cursor is never ahead of the store it points into
-                    volumes:
-                      - esdb-data:/var/lib/esdb
-                    restart: unless-stopped
                     healthcheck:
                       test: ["CMD", "eventsourcingdb", "diagnostics", "--url", "http://localhost:3000", "--api-token", "{{token}}"]
-                      # every second while it starts, every 30 s once it answers (Docker Engine 25 or later)
-                      interval: 30s
-                      timeout: 5s
-                      retries: 3
-                      start_period: 120s
-                      start_interval: 1s
+                    ports:
+                      - "127.0.0.1:3000:3000"
+                """.replace("{{token}}", ESDB_TOKEN), "ESDB_API_TOKEN: " + ESDB_TOKEN);
+    }
 
+    static String composeOverride(String eventStore, String secret) {
+        return """
+                # Local work only: `docker compose up` reads this file by itself, `docker compose -f compose.yaml up` does not.
+                # It has a known secret for the event store, opens both stores to this machine and switches the domain console
+                # on (/_dev/* and CORS, proposal 1003); never deploy it. `!reset` needs Docker Compose 2.24 or later.
+                services:
+                  eventstore:
+                    secrets: !reset []
+                {{eventStore}}
+                  readstore:
+                    ports:
+                      - "127.0.0.1:27018:27017"
+
+                  # point the esdm-vue-reader viewer at http://localhost:8080 for commands, read models and events
+                  api:
+                    environment:
+                      {{secret}}
+                      DEV_CONSOLE: "true"
+                    ports: !override
+                      - "127.0.0.1:8080:8080"
+
+                  worker:
+                    environment:
+                      {{secret}}
                 """
-                .replace("{{token}}", ESDB_TOKEN)
-                + readStoreService()
-                + appServices("eventstore", List.of(
-                        "ESDB_URL: \"http://eventstore:3000\"",
-                        "ESDB_API_TOKEN: " + ESDB_TOKEN))
-                + """
-                volumes:
-                  esdb-data:
-                  mongo-data:
-                """;
+                .replace("{{eventStore}}\n", eventStore + "\n").replace("{{secret}}", secret);
     }
 
     static String readStoreService() {
         return """
                   readstore:
                     image: mongo:7
-                    ports:
-                      - "27018:27017"
                     volumes:
                       - mongo-data:/data/db
                     restart: unless-stopped
@@ -237,6 +294,8 @@ final class Bootstrap {
             out.append("      readstore:\n");
             out.append("        condition: service_healthy\n");
             out.append("    restart: unless-stopped\n");
+            // A process whose store is silent needs longer than the 10 s of Docker to close.
+            out.append("    stop_grace_period: 15s\n");
             out.append("    healthcheck:\n");
             if (role.equals("api")) {
                 out.append("      test: [\"CMD\", \"curl\", \"-fsS\", \"-o\", \"/dev/null\", \"http://127.0.0.1:8080/health\"]\n");
@@ -255,8 +314,6 @@ final class Bootstrap {
             }
             out.append("\n");
         }
-        out.append("# Domain console: the api serves the 0004 dev contract (/_dev/*) - point the\n");
-        out.append("# esdm-vue-reader viewer at http://localhost:8080 for commands / read models / events.\n\n");
         return out.toString();
     }
 
@@ -271,7 +328,11 @@ final class Bootstrap {
 
     static String envExample() {
         return """
+                # api (HTTP), worker (subscriptions) or all (both, for local debugging)
+                APP_ROLE=all
                 HTTP_PORT=8080
+                # The domain console of proposal 1003 (/_dev/* and CORS); leave it out in production.
+                DEV_CONSOLE=true
 
                 MONGO_DB=app
                 MONGO_URL=mongodb://readstore:27017
@@ -287,19 +348,22 @@ final class Bootstrap {
                 spring.application.name={{app}}
 
                 server.port=${HTTP_PORT:8080}
+                # A stop answers the requests it has before the stores are closed (support/Stop).
+                server.shutdown=graceful
+                # A body above the limit is read to its end, so that its sender sees the answer.
+                server.tomcat.max-swallow-size=64MB
 
                 # A reaction's command carries what caused it into its own events (support/Write reads it back).
                 opencqrs.metadata.propagation.keys=causation
 
                 esdb.server.uri=${ESDB_URL:http://localhost:3000}
-                esdb.server.api-token=${ESDB_API_TOKEN:{{token}}}
+                esdb.server.api-token=${ESDB_API_TOKEN:}
 
                 # Spring Boot 4 moved these off spring.data.mongodb.* (deprecated at error level).
                 spring.mongodb.uri=${MONGO_URL:mongodb://localhost:27017}
                 spring.mongodb.database=${MONGO_DB:app}
                 """
-                .replace("{{app}}", appName)
-                .replace("{{token}}", ESDB_TOKEN);
+                .replace("{{app}}", appName);
     }
 
     static String storeConfiguration(String basePackage) {
@@ -307,6 +371,7 @@ final class Bootstrap {
                 package {{pkg}}.config;
 
                 import {{pkg}}.support.Store;
+                import com.opencqrs.esdb.client.Marshaller;
                 import java.net.URI;
                 import java.net.http.HttpClient;
                 import org.springframework.beans.factory.annotation.Value;
@@ -324,17 +389,74 @@ final class Bootstrap {
                         return new Store(URI.create(uri), token, objectMapper);
                     }
 
-                    /** The framework's command client calls the store through the same bounded HTTP client. */
+                    /** The framework's command client calls the store through the same bounded HTTP client, on the v2 API. */
                     @Bean
                     public HttpClient.Builder esdbHttpClientBuilder() {
                         return Store.httpClient();
+                    }
+
+                    @Bean
+                    public Marshaller esdbMarshaller(ObjectMapper objectMapper) {
+                        return new Store.FrameworkMarshaller(objectMapper);
                     }
                 }
                 """
                 .replace("{{pkg}}", basePackage);
     }
 
+    /** How to run the app for others: what to set, what it expects around it, and how to restore it. */
+    static String deployReadme(String secret, String form, String upgrade) {
+        return """
+                ## Deploy
+
+                `docker compose up` is for local work: it also reads `compose.override.yaml`, which has a known `{{secret}}`,
+                opens the ports of both stores on 127.0.0.1 and switches the domain console on. To deploy, name the one file:
+
+                ```sh
+                export {{secret}}=...   # {{form}}; or a line in the file .env
+                docker compose -f compose.yaml up -d --build
+                ```
+
+                - Without `{{secret}}` compose refuses to start. The `.env` you copied from `.env.example` is for local work, do
+                  not deploy it.
+                - Only the api has a port (8080). Put a proxy with TLS and a login in front of it: the app has neither.
+                - MongoDB has no login. It can be reached from the containers of this compose network only, so put nothing else
+                  in there.
+                - An outbound call whose key is not set is not sent: its handler stops and names the variable (`ops status`).
+                - On `docker compose stop` the api answers the requests it has before it ends, for up to 8 s, and the worker
+                  finishes the events it has and saves how far it is.
+                - Run one worker. With several every event still has its effect once, but an outbound call may go out once per
+                  worker, with the same `Idempotency-Key`.
+                - Restore both stores from the same moment, or a read store that is older than the event store, never a newer
+                  one: the worker then ends with exit 78, since it would pass over new events it takes for read.
+                - If only the newer read store is left, for example after a failover that lost the last events: stop api and
+                  worker, empty the read store, start again. Projections are built again from the first event. Policies, process
+                  managers and outbound handlers begin at the newest event, as on a first start: nothing is sent twice, but
+                  events they had not handled are passed over, and the instances of the process managers with their timers are
+                  gone.
+                - `GET /health` answers 200 also when something is wrong: read `status`. `worker` is `DEGRADED` when no worker
+                  has been heard of for 60 s. `GET /health/ready` answers 200 once the app takes traffic, and 503 before.
+                - The health routes are for the operator: they name subscriptions, events and the error they stand at. A public
+                  proxy passes on only `/health/ready`.
+                {{upgrade}}
+                ## Domain console
+
+                With `DEV_CONSOLE=true` the app serves the domain console contract (proposal 1003) under `/_dev`, with CORS.
+                `compose.override.yaml` and `.env.example` set it for local work. Without it `/_dev/*` answers 404 and no CORS
+                header is sent.
+
+                """
+                .replace("{{secret}}", secret).replace("{{form}}", form).replace("{{upgrade}}", upgrade);
+    }
+
     static String readme(String appName, String domain) {
+        return readme(appName, domain, deployReadme("ESDB_API_TOKEN", "at least 32 characters, no spaces", """
+                - The app speaks the v2 API of EventSourcingDB, so the store is 1.3.0 or newer, and a proxy in front of the store lets
+                  the HTTP method `QUERY` through.
+                """));
+    }
+
+    static String readme(String appName, String domain, String deploy) {
         return """
                 # {{app}}
 
@@ -352,13 +474,13 @@ final class Bootstrap {
 
                 The API listens on `http://localhost:8080`.
 
-                ## Surface
+                {{deploy}}## Surface
 
                 | Route                       | Purpose                                   |
                 |-----------------------------|-------------------------------------------|
                 | `POST /<context>/<command>` | fire a command                            |
                 | `GET  /<context>/<query>`   | read a read model                         |
-                | `GET  /_dev/catalog`        | the model catalog (0004 console contract) |
+                | `GET  /_dev/catalog`        | the model catalog (1003 console contract) |
                 | `GET  /_dev/bpmn`           | the authoring diagram                     |
                 | `GET  /_dev/events`         | the newest 50 raw events                  |
 
@@ -375,6 +497,7 @@ final class Bootstrap {
                 The emitted tests are the model's given-when-then scenarios, run against OpenCQRS'
                 `CommandHandlingTestFixture` - no database required.
                 """
+                .replace("{{deploy}}", deploy)
                 .replace("{{app}}", appName)
                 .replace("{{domain}}", domain);
     }
@@ -386,8 +509,10 @@ final class Bootstrap {
                 import {{pkg}}.support.Ops;
                 import {{pkg}}.support.Roles;
                 import {{pkg}}.support.Failure;
+                import {{pkg}}.support.Stop;
                 import {{pkg}}.support.Telemetry;
                 import {{pkg}}.support.Worker;
+                import java.util.Map;
                 import org.springframework.boot.SpringApplication;
                 import org.springframework.boot.WebApplicationType;
                 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -407,14 +532,15 @@ final class Bootstrap {
                         if (!Roles.serves()) {
                             application.setWebApplicationType(WebApplicationType.NONE);
                         }
+                        application.setRegisterShutdownHook(false);
+                        // Requests get 8 s; the feeds of a worker keep that time themselves and save their cursors after it.
+                        application.setDefaultProperties(Map.of("spring.lifecycle.timeout-per-shutdown-phase", Roles.serves() ? "8s" : "11s"));
+                        Stop stop = Stop.onSignal();
                         try {
-                            application.run(args);
-                        } catch (RuntimeException failed) {
+                            stop.serves(application.run(args));
+                        } catch (RuntimeException | Error failed) {
                             // Any bean that met a refused configuration at boot ends the process the same way.
-                            if (Failure.misconfigured(failed)) {
-                                System.exit(Worker.EXIT_CONFIG);
-                            }
-                            throw failed;
+                            Stop.exit(failed instanceof RuntimeException && Failure.misconfigured(failed) ? Worker.EXIT_CONFIG : 1);
                         }
                     }
                 }
@@ -427,6 +553,7 @@ final class Bootstrap {
                 package {{pkg}}.config;
 
                 import {{pkg}}.support.EventSchemas;
+                import {{pkg}}.support.Numbers;
                 import {{pkg}}.support.Write;
                 import com.opencqrs.framework.CqrsFrameworkException;
                 import com.opencqrs.framework.serialization.EventData;
@@ -444,17 +571,21 @@ final class Bootstrap {
                 public class NimbusEventDataMarshaller implements EventDataMarshaller {
 
                     private final ObjectMapper objectMapper;
+                    private final ObjectMapper stated;
                     private final EventTypeResolver types;
 
                     public NimbusEventDataMarshaller(ObjectMapper objectMapper, EventTypeResolver types) {
                         this.objectMapper = objectMapper;
+                        // An optional field that is not stated stays out of the event; a stated null is a node of its own.
+                        this.stated = objectMapper.rebuild().changeDefaultPropertyInclusion(
+                                all -> all.withValueInclusion(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)).build();
                         this.types = types;
                     }
 
                     @Override
                     public <E> Map<String, ?> serialize(EventData<E> data) {
                         try {
-                            Map<?, ?> payload = objectMapper.convertValue(data.payload(), Map.class);
+                            Object payload = Numbers.plain(stated.convertValue(data.payload(), Map.class));
                             // No writer may store an event its own readers would refuse to decode.
                             EventSchemas.check(types.getEventType(data.payload().getClass()), payload);
                             Map<?, ?> metaData = objectMapper.convertValue(data.metaData(), Map.class);
@@ -487,18 +618,21 @@ final class Bootstrap {
         return """
                 package {{pkg}}.config;
 
+                import {{pkg}}.dev.DevConsole;
+                import org.springframework.context.annotation.Conditional;
                 import org.springframework.context.annotation.Configuration;
                 import org.springframework.web.servlet.config.annotation.CorsRegistry;
                 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
-                /** Permissive CORS so a domain console served from another origin can drive this app (0004 section 5). */
+                /** Permissive CORS so a domain console served from another origin can drive this app, only where it is switched on. */
                 @Configuration
+                @Conditional(DevConsole.class)
                 public class WebConfiguration implements WebMvcConfigurer {
 
                     @Override
                     public void addCorsMappings(CorsRegistry registry) {
                         registry.addMapping("/**")
-                                .allowedOriginPatterns("*")
+                                .allowedOrigins("*")
                                 .allowedMethods("GET", "POST", "OPTIONS")
                                 .allowedHeaders("*");
                     }
@@ -524,16 +658,24 @@ final class Bootstrap {
                 public class ReadStoreConfiguration {
 
                     public static final int MONGO_POOL = 100;
+                    /** How long a call looks for a server; the default of the driver is 30 s. */
+                    public static final long READ_STORE_DEADLINE_MS = 5_000;
 
                     @Bean
                     public MongoClientSettingsBuilderCustomizer readStorePool() {
-                        return settings -> settings
+                        return settings -> bounded(settings);
+                    }
+
+                    public static com.mongodb.MongoClientSettings.Builder bounded(com.mongodb.MongoClientSettings.Builder settings) {
+                        return settings
+                                .applyToClusterSettings(cluster -> cluster
+                                        .serverSelectionTimeout(READ_STORE_DEADLINE_MS, java.util.concurrent.TimeUnit.MILLISECONDS))
                                 .applyToConnectionPoolSettings(pool -> pool
                                         .maxSize(MONGO_POOL)
                                         .minSize(10)
                                         .maxConnecting(50)
                                         .maxWaitTime(5, java.util.concurrent.TimeUnit.SECONDS)
-                                        .maxConnectionLifeTime(5, java.util.concurrent.TimeUnit.SECONDS)
+                                        .maxConnectionLifeTime(30, java.util.concurrent.TimeUnit.SECONDS)
                                         .maintenanceFrequency(1, java.util.concurrent.TimeUnit.SECONDS))
                                 .applyToSocketSettings(sockets -> sockets
                                         .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
@@ -554,10 +696,16 @@ final class Bootstrap {
                 /** The family's error body: {@code { error, message, details }}. */
                 public record ApiError(String error, String message, Map<String, Object> details) {
 
-                    public static Map<String, Object> details(String... keysAndValues) {
+                    public static final ApiError NOT_FOUND =
+                            new ApiError("NOT_FOUND", "There is nothing at this path", Map.of("errorCode", "NOT_FOUND"));
+                    /** The address of the store is for the log only. */
+                    public static final ApiError UNAVAILABLE =
+                            new ApiError("SERVICE_UNAVAILABLE", "A store gave no answer in time", Map.of("errorCode", "STORE_UNAVAILABLE"));
+
+                    public static Map<String, Object> details(Object... keysAndValues) {
                         Map<String, Object> details = new LinkedHashMap<>();
                         for (int i = 0; i < keysAndValues.length; i += 2) {
-                            details.put(keysAndValues[i], keysAndValues[i + 1]);
+                            details.put((String) keysAndValues[i], keysAndValues[i + 1]);
                         }
                         return details;
                     }
@@ -608,34 +756,6 @@ final class Bootstrap {
                 .replace("{{pkg}}", basePackage);
     }
 
-    static String malformedSubject(String basePackage) {
-        return """
-                package {{pkg}}.support;
-
-                import com.opencqrs.esdb.client.ClientException;
-
-                /** The store's refusal of a subject it cannot hold: EventSourcingDB answers 400 "subject is malformed". */
-                public final class MalformedSubject {
-
-                    private MalformedSubject() {}
-
-                    /** True only for that refusal anywhere in the cause chain; every other store failure stays an error. */
-                    public static boolean refused(Throwable failure) {
-                        for (Throwable cause = failure; cause != null; cause = cause.getCause() == cause ? null : cause.getCause()) {
-                            if (cause instanceof ClientException.HttpException http
-                                    && http.getStatusCode() == 400
-                                    && String.valueOf(http.getMessage()).contains("subject is malformed")) {
-                                return true;
-                            }
-                        }
-                        // The same answer to the app's own reads of the store (a reaction reading its target).
-                        return Store.malformedSubject(failure);
-                    }
-                }
-                """
-                .replace("{{pkg}}", basePackage);
-    }
-
     static String guardViolation(String basePackage) {
         return """
                 package {{pkg}}.support;
@@ -652,135 +772,6 @@ final class Bootstrap {
                 .replace("{{pkg}}", basePackage);
     }
 
-    static String guards(String basePackage) {
-        return """
-                package {{pkg}}.support;
-
-                /** Runtime support for compiled FEEL guards (proposal 0002). */
-                public final class Guards {
-
-                    private Guards() {}
-
-                    /**
-                     * Orders two guard operands the way FEEL does: numerically when both are numbers, otherwise by
-                     * natural order for like types (dates and timestamps are ISO-8601, so lexical order is chronological).
-                     */
-                    @SuppressWarnings("unchecked")
-                    public static int compare(Object left, Object right) {
-                        if (left instanceof Number leftNumber && right instanceof Number rightNumber) {
-                            return Double.compare(leftNumber.doubleValue(), rightNumber.doubleValue());
-                        }
-                        if (left instanceof Comparable<?> && left.getClass().isInstance(right)) {
-                            return ((Comparable<Object>) left).compareTo(right);
-                        }
-                        return String.valueOf(left).compareTo(String.valueOf(right));
-                    }
-
-                    /**
-                     * FEEL equality. Numbers compare by value, so a {@code Long} field and an {@code int} literal are
-                     * equal when they should be - {@link java.util.Objects#equals} would compare box types and say no.
-                     */
-                    /**
-                     * FEEL arithmetic, always in the real number domain: Java is the only target
-                     * language that would divide two integers as integers.
-                     */
-                    public static double add(Object left, Object right) {
-                        return number(left) + number(right);
-                    }
-
-                    public static double subtract(Object left, Object right) {
-                        return number(left) - number(right);
-                    }
-
-                    public static double multiply(Object left, Object right) {
-                        return number(left) * number(right);
-                    }
-
-                    /**
-                     * FEEL yields null on a zero divisor, and null in a predicate is false. NaN carries
-                     * that here, because {@link #ordered} makes every comparison against it false - the
-                     * same outcome the sibling languages reach with their own NaN.
-                     */
-                    public static double divide(Object left, Object right) {
-                        double divisor = number(right);
-
-                        return divisor == 0 ? Double.NaN : number(left) / divisor;
-                    }
-
-                    /** An ISO-8601 date is already this family's wire form, so date() only validates it. */
-                    public static String date(Object value) {
-                        return java.time.LocalDate.parse(String.valueOf(value)).toString();
-                    }
-
-                    /** A date plus whole days, back in the ISO form everything else compares. */
-                    public static String datePlusDays(Object date, Object days) {
-                        return java.time.LocalDate.parse(String.valueOf(date))
-                                .plusDays((long) number(days))
-                                .toString();
-                    }
-
-                    /** {@code a.b} on an object-typed field, which arrives here as a map. */
-                    public static Object property(Object value, String name) {
-                        return value instanceof java.util.Map<?, ?> map ? map.get(name) : null;
-                    }
-
-                    public static long count(Object value) {
-                        return value instanceof java.util.Collection<?> items ? items.size() : 0;
-                    }
-
-                    public static double sum(Object value) {
-                        if (!(value instanceof java.util.Collection<?> items)) {
-                            return 0;
-                        }
-
-                        return items.stream().mapToDouble(Guards::number).sum();
-                    }
-
-                    public static boolean startsWith(Object value, Object prefix) {
-                        return String.valueOf(value).startsWith(String.valueOf(prefix));
-                    }
-
-                    public static boolean endsWith(Object value, Object suffix) {
-                        return String.valueOf(value).endsWith(String.valueOf(suffix));
-                    }
-
-                    public static boolean contains(Object value, Object part) {
-                        return String.valueOf(value).contains(String.valueOf(part));
-                    }
-
-                    /** Ordering as a predicate: an unusable operand answers false in both directions. */
-                    public static boolean ordered(String operator, Object left, Object right) {
-                        if (left instanceof Double leftNaN && leftNaN.isNaN()) {
-                            return false;
-                        }
-                        if (right instanceof Double rightNaN && rightNaN.isNaN()) {
-                            return false;
-                        }
-                        int order = compare(left, right);
-
-                        return switch (operator) {
-                            case "<" -> order < 0;
-                            case "<=" -> order <= 0;
-                            case ">" -> order > 0;
-                            default -> order >= 0;
-                        };
-                    }
-
-                    static double number(Object value) {
-                        return value instanceof Number n ? n.doubleValue() : Double.NaN;
-                    }
-
-                    public static boolean equal(Object left, Object right) {
-                        if (left instanceof Number leftNumber && right instanceof Number rightNumber) {
-                            return Double.compare(leftNumber.doubleValue(), rightNumber.doubleValue()) == 0;
-                        }
-                        return java.util.Objects.equals(left, right);
-                    }
-                }
-                """
-                .replace("{{pkg}}", basePackage);
-    }
-
     static String exceptionHandler(String basePackage) {
         return """
                 package {{pkg}}.config;
@@ -788,11 +779,15 @@ final class Bootstrap {
                 import static {{pkg}}.support.ApiError.details;
 
                 import {{pkg}}.support.ApiError;
+                import {{pkg}}.support.Body;
+                import {{pkg}}.support.Errors;
                 import {{pkg}}.support.EventSchemas;
                 import {{pkg}}.support.Failure;
+                import {{pkg}}.support.Store;
                 import {{pkg}}.support.Write;
                 import {{pkg}}.support.GuardViolationException;
                 import {{pkg}}.support.IllegalTransitionException;
+                import {{pkg}}.support.InvariantViolationException;
                 import com.opencqrs.framework.client.ConcurrencyException;
                 import com.opencqrs.framework.command.CommandSubjectAlreadyExistsException;
                 import java.util.Map;
@@ -815,14 +810,12 @@ final class Bootstrap {
                     @Override
                     protected ResponseEntity<Object> handleExceptionInternal(Exception exception, Object body, HttpHeaders headers,
                             HttpStatusCode statusCode, WebRequest request) {
+                        if (statusCode.value() == 404 || statusCode.value() == 405) {
+                            return ResponseEntity.status(404).body(ApiError.NOT_FOUND);
+                        }
                         HttpStatus status = HttpStatus.resolve(statusCode.value());
                         String kind = statusCode.value() == 400 ? "INVALID_INPUT"
                                 : status != null ? status.name() : "HTTP_" + statusCode.value();
-                        // A body that is not JSON never reaches the router; every other input check is the routed command's.
-                        if (exception instanceof org.springframework.http.converter.HttpMessageNotReadableException) {
-                            return ResponseEntity.status(HttpStatus.BAD_REQUEST).headers(headers)
-                                    .body(new ApiError("INVALID_INPUT", "The request body is not valid JSON", details("errorCode", "INVALID_BODY")));
-                        }
                         return ResponseEntity.status(statusCode).headers(headers)
                                 .body(new ApiError(kind, String.valueOf(exception.getMessage()), details("errorCode", kind)));
                     }
@@ -839,6 +832,17 @@ final class Bootstrap {
                         return conflict(
                                 exception.getMessage(),
                                 details("errorCode", "GUARD_VIOLATION", "command", exception.command()));
+                    }
+
+                    @ExceptionHandler(InvariantViolationException.class)
+                    public ResponseEntity<ApiError> onInvariantViolation(InvariantViolationException exception) {
+                        // It names the boundary of the rule, never the value of a key.
+                        return conflict(
+                                exception.getMessage(),
+                                exception.boundary() == null
+                                        ? details("errorCode", "INVARIANT_VIOLATION", "command", exception.command(), "invariant", exception.invariant())
+                                        : details("errorCode", "INVARIANT_VIOLATION", "command", exception.command(), "boundary", exception.boundary(),
+                                                "invariant", exception.invariant()));
                     }
 
                     // A create racing another one re-decides and lands here too, so every loser gets this body.
@@ -867,9 +871,25 @@ final class Bootstrap {
                         return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), details("errorCode", "INVALID_ID"));
                     }
 
+                    @ExceptionHandler(Write.UnsafeKeyException.class)
+                    public ResponseEntity<ApiError> onUnsafeKey(Write.UnsafeKeyException exception) {
+                        return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), details("errorCode", "UNSAFE_KEY"));
+                    }
+
                     @ExceptionHandler(EventSchemas.InvalidInput.class)
                     public ResponseEntity<ApiError> onInvalidInput(EventSchemas.InvalidInput exception) {
-                        return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), details("errorCode", "INVALID_INPUT"));
+                        return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), exception.issues().isEmpty()
+                                ? details("errorCode", "INVALID_INPUT") : details("errorCode", "INVALID_INPUT", "issues", exception.issues()));
+                    }
+
+                    @ExceptionHandler(Body.Unreadable.class)
+                    public ResponseEntity<ApiError> onUnreadable(Body.Unreadable exception) {
+                        return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), details("errorCode", "INVALID_BODY"));
+                    }
+
+                    @ExceptionHandler({Body.TooLarge.class, Errors.EventTooLarge.class})
+                    public ResponseEntity<ApiError> onTooLarge(RuntimeException exception) {
+                        return toHttp(HttpStatus.CONTENT_TOO_LARGE, "BODY_TOO_LARGE", exception.getMessage(), details("errorCode", "BODY_TOO_LARGE"));
                     }
 
                     @ExceptionHandler(EventSchemas.Mismatch.class)
@@ -877,22 +897,24 @@ final class Bootstrap {
                         return toHttp(HttpStatus.BAD_REQUEST, "INVALID_INPUT", exception.getMessage(), details("errorCode", "SCHEMA_MISMATCH"));
                     }
 
-                    // The store answers 409 also when it refuses the data itself; only a lost race is a conflict.
                     @ExceptionHandler(ConcurrencyException.class)
                     public ResponseEntity<ApiError> onConcurrency(ConcurrencyException exception) {
+                        // The framework makes it of any 409, also of one a proxy answered; only a lost race is a conflict.
                         if (!Write.lostRace(exception)) {
-                            return internal(exception);
+                            return onUnexpected(exception);
                         }
                         return conflict("concurrent modification", details("errorCode", "CONCURRENCY_CONFLICT"));
                     }
 
                     // Anything else: a store out of reach is 503 STORE_UNAVAILABLE, the rest one fixed 500 body.
-                    // Bare annotation: the fallback is no refusal, so the reaction rule does not read it as one.
                     @ExceptionHandler
                     public ResponseEntity<ApiError> onUnexpected(Exception exception) {
-                        if (!Failure.misconfigured(exception) && Failure.classify(exception) == Failure.Kind.TRANSIENT) {
-                            return toHttp(HttpStatus.SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", Failure.describe(exception),
-                                    details("errorCode", "STORE_UNAVAILABLE"));
+                        if (Store.tooLarge(exception)) {
+                            return onTooLarge(Errors.eventTooLarge(exception));
+                        }
+                        if (Failure.classify(exception) == Failure.Kind.TRANSIENT) {
+                            log.warn("request failed, a store is away: {}", Failure.describe(exception));
+                            return ResponseEntity.status(503).body(ApiError.UNAVAILABLE);
                         }
                         return internal(exception);
                     }
@@ -922,10 +944,15 @@ final class Bootstrap {
         return """
                 package {{pkg}}.config;
 
+                import {{pkg}}.support.ApiError;
+                import {{pkg}}.support.Failure;
+                import {{pkg}}.support.Heartbeat;
                 import {{pkg}}.support.Registry;
                 import {{pkg}}.support.Store;
+                import {{pkg}}.support.Telemetry;
+                import {{pkg}}.support.Times;
                 import {{pkg}}.support.Worker;
-                import java.time.Instant;
+                import java.util.ArrayList;
                 import java.util.LinkedHashMap;
                 import java.util.List;
                 import java.util.Map;
@@ -935,6 +962,7 @@ final class Bootstrap {
                 import java.util.concurrent.Future;
                 import java.util.concurrent.TimeUnit;
                 import java.util.concurrent.TimeoutException;
+                import java.util.stream.Stream;
                 import org.springframework.data.mongodb.core.MongoTemplate;
                 import org.springframework.http.ResponseEntity;
                 import org.springframework.web.bind.annotation.GetMapping;
@@ -947,6 +975,7 @@ final class Bootstrap {
                     // A store that takes the connection but never answers must not hold a health route past its caller's deadline.
                     public static final long HEALTH_READ_DEADLINE_MS = 2_000;
                     private static final ExecutorService READS = Executors.newVirtualThreadPerTaskExecutor();
+                    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(HealthController.class);
 
                     private final MongoTemplate mongo;
                     private final Store store;
@@ -958,8 +987,6 @@ final class Bootstrap {
                         this.registry = registry;
                     }
 
-                    private record Feeds(List<Registry.Status> halted, List<Registry.Degraded> degraded) {}
-
                     @GetMapping("/health")
                     public Map<String, Object> health() {
                         Future<?> readStoreAnswer = READS.submit(() -> {
@@ -967,44 +994,40 @@ final class Bootstrap {
                             return true;
                         });
                         Future<?> eventStoreAnswer = READS.submit(store::probe);
-                        Future<Feeds> feedsAnswer = READS.submit(() -> new Feeds(registry.halted(), registry.degraded()));
-                        Future<List<Registry.HaltedProcess>> processesAnswer = READS.submit(registry::haltedProcesses);
+                        Future<Registry.Report> states = READS.submit(() -> registry.report(Registry.HALTED_LIST_CAP));
+                        Future<List<Registry.Degraded>> beats = READS.submit(() -> Stream.ofNullable(Heartbeat.silent(mongo.getDb())).toList());
                         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HEALTH_READ_DEADLINE_MS);
                         String readStore = answers(readStoreAnswer, deadline);
                         String eventStore = answers(eventStoreAnswer, deadline);
-                        Feeds feeds = within(feedsAnswer, deadline);
-                        List<Registry.HaltedProcess> processes = within(processesAnswer, deadline);
+                        Registry.Report report = within(states, deadline);
+                        List<Registry.Degraded> worker = within(beats, deadline);
+                        List<Registry.Degraded> degraded = new ArrayList<>(worker == null ? List.of() : worker);
+                        degraded.addAll(report == null ? List.of() : report.degraded());
 
                         Map<String, Object> status = new LinkedHashMap<>();
                         status.put("httpApi", "OK");
                         status.put("eventStore", eventStore);
                         status.put("readStore", readStore);
-                        status.put("{{storeKey}}", eventStore);
-                        status.put("mongoDb", readStore);
-                        status.put("subscriptions", feeds == null ? "ERROR"
-                                : !feeds.halted().isEmpty() ? "HALTED" : !feeds.degraded().isEmpty() ? "DEGRADED" : "OK");
-                        // A halted process manager instance is not a halted feed: it gets a field of its own.
-                        status.put("processes", processes == null ? "ERROR" : processes.isEmpty() ? "OK" : "HALTED");
+                        status.put("subscriptions", report == null ? "ERROR" : report.feeds());
+                        status.put("processes", report == null ? "ERROR" : report.processes());
+                        status.put("worker", worker == null ? "ERROR" : worker.isEmpty() ? "OK" : "DEGRADED");
 
                         Map<String, Object> body = new LinkedHashMap<>();
-                        body.put("timestamp", Instant.now().toString());
+                        body.put("timestamp", Times.now());
+                        body.put("correlationId", Telemetry.correlationId());
                         body.put("status", status);
-                        body.put("haltedSubscriptions", feeds == null ? List.of() : feeds.halted());
-                        body.put("haltedProcesses", processes == null ? List.of() : processes);
-                        body.put("degraded", feeds == null ? List.of() : feeds.degraded());
+                        body.put("haltedSubscriptions", report == null ? List.of() : report.haltedSubscriptions());
+                        body.put("haltedProcesses", report == null ? List.of() : report.haltedProcesses());
+                        body.put("degraded", degraded);
                         return body;
                     }
 
                     @GetMapping("/health/subscriptions")
-                    public ResponseEntity<Map<String, Object>> healthSubscriptions() {
+                    public ResponseEntity<Object> healthSubscriptions() {
                         Future<List<Registry.Status>> answer = READS.submit(registry::statuses);
                         List<Registry.Status> statuses = within(answer, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HEALTH_READ_DEADLINE_MS));
                         if (statuses == null) {
-                            Map<String, Object> body = new LinkedHashMap<>();
-                            body.put("error", "SERVICE_UNAVAILABLE");
-                            body.put("message", "the read store gave no subscription states within " + HEALTH_READ_DEADLINE_MS + " ms");
-                            body.put("details", Map.of("errorCode", "STORE_UNAVAILABLE"));
-                            return ResponseEntity.status(503).body(body);
+                            return ResponseEntity.status(503).body(ApiError.UNAVAILABLE);
                         }
                         return ResponseEntity.ok(Map.of("subscriptions", statuses));
                     }
@@ -1020,6 +1043,8 @@ final class Bootstrap {
                             return read.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
                         } catch (TimeoutException | ExecutionException e) {
                             read.cancel(true);
+                            log.warn("a store gave no answer to a health route: {}", e instanceof TimeoutException ? "none within "
+                                    + HEALTH_READ_DEADLINE_MS + " ms" : Failure.describe(e.getCause()));
                             return null;
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
@@ -1033,29 +1058,49 @@ final class Bootstrap {
                 .replace("{{pkg}}", basePackage);
     }
 
+    /** The domain console of proposal 1003 is there only where DEV_CONSOLE is exactly {@code true}. */
+    static String devConsole(String basePackage) {
+        return """
+                package {{pkg}}.dev;
+
+                import org.springframework.context.annotation.Condition;
+                import org.springframework.context.annotation.ConditionContext;
+                import org.springframework.core.type.AnnotatedTypeMetadata;
+
+                /** Holds where DEV_CONSOLE is exactly {@code true}: the routes and the CORS headers of the domain console. */
+                public class DevConsole implements Condition {
+
+                    @Override
+                    public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+                        return "true".equals(context.getEnvironment().getProperty("DEV_CONSOLE"));
+                    }
+                }
+                """
+                .replace("{{pkg}}", basePackage);
+    }
+
     static String devController(String basePackage) {
         return """
                 package {{pkg}}.dev;
 
                 import {{pkg}}.support.Store;
-                import {{pkg}}.support.Subscription;
                 import java.io.IOException;
                 import java.io.UncheckedIOException;
                 import java.nio.charset.StandardCharsets;
-                import java.util.ArrayList;
-                import java.util.LinkedHashMap;
                 import java.util.List;
                 import java.util.Map;
+                import org.springframework.context.annotation.Conditional;
                 import org.springframework.core.io.ClassPathResource;
                 import org.springframework.http.MediaType;
                 import org.springframework.web.bind.annotation.GetMapping;
                 import org.springframework.web.bind.annotation.RestController;
 
                 /**
-                 * Dev-only window onto the app for an external domain console (0004): the model catalog, the
-                 * authoring BPMN and the raw event stream. Not part of the domain API - never expose it in production.
+                 * Dev-only window onto the app for an external domain console (1003): the model catalog, the
+                 * authoring BPMN and the raw event stream. It is there only with DEV_CONSOLE=true - never set that in production.
                  */
                 @RestController
+                @Conditional(DevConsole.class)
                 public class DevController {
 
                     private static final int WINDOW = 50;
@@ -1076,28 +1121,10 @@ final class Bootstrap {
                         return classpath("bpmn.xml");
                     }
 
-                    /** The newest {@value #WINDOW} events, mapped to the uniform 0004 row shape, newest first. */
+                    /** The newest {@value #WINDOW} events, mapped to the uniform 1003 row shape, newest first. */
                     @GetMapping(value = "/_dev/events", produces = MediaType.APPLICATION_JSON_VALUE)
                     public List<Map<String, Object>> devEvents() {
-                        List<Map<String, Object>> rows = new ArrayList<>();
-                        for (Subscription.Event event : store.recent(WINDOW)) {
-                            rows.add(row(event));
-                        }
-                        return rows;
-                    }
-
-                    private Map<String, Object> row(Subscription.Event event) {
-                        String[] segments = event.subject().split("/");
-                        Object payload = event.data() == null ? null : event.data().get("payload");
-                        Map<String, Object> row = new LinkedHashMap<>();
-                        row.put("id", event.id());
-                        row.put("aggregate", segments.length > 1 ? segments[1] : "");
-                        row.put("aggregate_id", segments.length > 0 ? segments[segments.length - 1] : "");
-                        row.put("playhead", store.playhead(event.id()));
-                        row.put("event", event.type());
-                        row.put("payload", payload);
-                        row.put("recorded_on", event.time() == null ? null : event.time().toString());
-                        return row;
+                        return store.recent(WINDOW);
                     }
 
                     private static String classpath(String name) {

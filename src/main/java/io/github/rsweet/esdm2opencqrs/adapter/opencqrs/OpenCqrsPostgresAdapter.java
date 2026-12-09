@@ -58,6 +58,11 @@ public final class OpenCqrsPostgresAdapter extends OpenCqrsAdapter {
     }
 
     @Override
+    protected String composeOverride() {
+        return PostgresBootstrap.composeOverride();
+    }
+
+    @Override
     protected String envExample() {
         return PostgresBootstrap.envExample();
     }
@@ -91,7 +96,7 @@ public final class OpenCqrsPostgresAdapter extends OpenCqrsAdapter {
         project.add(
                 Naming.sourcePath(basePackage + ".config", "EventStoreConfiguration"),
                 PostgresBootstrap.eventStoreConfiguration(basePackage));
-        project.add("src/main/resources/schema.sql", PostgresBootstrap.schema());
+        emitRuntime(project, basePackage, "Schema");
         // Populated with the locally published OpenCQRS build; see the Dockerfile.
         project.add(".m2-overlay/.keep", "");
     }

@@ -12,14 +12,25 @@ public final class Aggregate {
     private final Schema state;
     private final List<Event> events = new ArrayList<>();
     private final List<Command> commands = new ArrayList<>();
+    private final List<Query.NamedRule> invariants;
+    private final boolean free;
     private StateMachine stateMachine;
 
-    public Aggregate(String name, String domain, String boundedContext, String identityField, Schema state) {
+    public Aggregate(
+            String name,
+            String domain,
+            String boundedContext,
+            String identityField,
+            Schema state,
+            List<Query.NamedRule> invariants,
+            boolean free) {
         this.name = name;
         this.domain = domain;
         this.boundedContext = boundedContext;
         this.identityField = identityField;
         this.state = state;
+        this.invariants = invariants;
+        this.free = free;
     }
 
     public String name() {
@@ -50,6 +61,15 @@ public final class Aggregate {
         return commands;
     }
 
+    public List<Query.NamedRule> invariants() {
+        return invariants;
+    }
+
+    /** Holds the free-standing events of a context and the commands bound to its boundaries (proposal 0007 section 8). */
+    public boolean free() {
+        return free;
+    }
+
     public StateMachine stateMachine() {
         return stateMachine;
     }
@@ -77,12 +97,5 @@ public final class Aggregate {
                 .filter(c -> c.name().equals(commandName))
                 .findFirst()
                 .orElse(null);
-    }
-
-    public Event createEvent() {
-        return events.stream()
-                .filter(e -> e.lifecycle() == Lifecycle.CREATE)
-                .findFirst()
-                .orElse(events.isEmpty() ? null : events.get(0));
     }
 }

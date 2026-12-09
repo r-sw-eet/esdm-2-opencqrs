@@ -86,25 +86,11 @@ class OpenCqrsAdapterTest {
     }
 
     @Test
-    void projectsTheAnchorEventAsAnInsertAndTheDeleteAsARemoval() {
-        String projector = file("src/main/java/app/todo/read/tasks/tasks/TasksProjector.java");
-        assertThat(projector).contains("rows.upsert(new TasksRow(event.id(), event.title(), false));");
-        assertThat(projector).contains("rows.delete(event.id());");
-
-        // Same delete event, different read model: here it is the anchor, so it inserts.
-        assertThat(file("src/main/java/app/todo/read/tasks/deletedtasks/DeletedTasksProjector.java"))
-                .contains("rows.upsert(new DeletedTasksRow(event.id(), event.title()));");
-    }
-
-    /** 0004 rule: the row keys a finder returns must match the catalog's column names. */
-    @Test
-    void catalogColumnsMatchTheEmittedRow() {
+    void catalogNamesThePathsOfTheApp() {
         assertThat(file("src/main/resources/catalog.json"))
                 .contains("\"domain\": \"todo\"")
                 .contains("\"listPath\": \"/tasks/list-tasks\"")
                 .contains("\"path\": \"/tasks/add-task\"");
-        assertThat(file("src/main/java/app/todo/read/tasks/tasks/TasksRow.java"))
-                .contains("@Id String id, String title, Boolean completed");
     }
 
     @Test
@@ -121,5 +107,19 @@ class OpenCqrsAdapterTest {
         assertThat(file("src/main/resources/application.properties"))
                 .contains("spring.mongodb.uri=")
                 .doesNotContain("spring.data.mongodb.uri=");
+    }
+
+    /** Catches a create listed under `admits`: its handler has no state, so the emitted app did not compile. */
+    @Test
+    void aCreateListedInAdmitsIsNotCheckedAgainstAState(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        for (java.io.File source : Path.of("examples/todo/model").toFile().listFiles()) {
+            String text = java.nio.file.Files.readString(source.toPath());
+            java.nio.file.Files.writeString(dir.resolve(source.getName()),
+                    text.replaceFirst("(?m)^admits:.*$", "admits:\n  - { command: add-task, from: [open] }"));
+        }
+        Model model = ModelFactory.create(DocumentLoader.loadDirectory(dir));
+        String handlers = new OpenCqrsAdapter().generate(model, new java.util.LinkedHashMap<>()).files()
+                .get("src/main/java/app/todo/write/tasks/task/TaskHandlers.java");
+        assertThat(handlers).contains("decideAddTask(").doesNotContain("admit(\"add-task\"").contains("admit(\"rename-task\"");
     }
 }

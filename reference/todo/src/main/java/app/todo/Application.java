@@ -3,8 +3,10 @@ package app.todo;
 import app.todo.support.Ops;
 import app.todo.support.Roles;
 import app.todo.support.Failure;
+import app.todo.support.Stop;
 import app.todo.support.Telemetry;
 import app.todo.support.Worker;
+import java.util.Map;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -24,14 +26,15 @@ public class Application {
         if (!Roles.serves()) {
             application.setWebApplicationType(WebApplicationType.NONE);
         }
+        application.setRegisterShutdownHook(false);
+        // Requests get 8 s; the feeds of a worker keep that time themselves and save their cursors after it.
+        application.setDefaultProperties(Map.of("spring.lifecycle.timeout-per-shutdown-phase", Roles.serves() ? "8s" : "11s"));
+        Stop stop = Stop.onSignal();
         try {
-            application.run(args);
-        } catch (RuntimeException failed) {
+            stop.serves(application.run(args));
+        } catch (RuntimeException | Error failed) {
             // Any bean that met a refused configuration at boot ends the process the same way.
-            if (Failure.misconfigured(failed)) {
-                System.exit(Worker.EXIT_CONFIG);
-            }
-            throw failed;
+            Stop.exit(failed instanceof RuntimeException && Failure.misconfigured(failed) ? Worker.EXIT_CONFIG : 1);
         }
     }
 }

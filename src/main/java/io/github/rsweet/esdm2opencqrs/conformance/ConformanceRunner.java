@@ -32,6 +32,8 @@ import java.util.concurrent.TimeUnit;
  */
 public final class ConformanceRunner {
 
+    /** Laid over the two compose files of the app: the port of this run and the stand-ins for external systems. */
+    private static final String RUNNER_FILE = "compose.runner.yaml";
     private static final Duration BOOT_TIMEOUT = Duration.ofSeconds(300);
     private static final Duration CONVERGE_TIMEOUT = Duration.ofSeconds(90);
     private static final Duration POLL_TIMEOUT = Duration.ofSeconds(45);
@@ -95,7 +97,7 @@ public final class ConformanceRunner {
         GeneratedProject project = adapter.generate(model, options);
         project.writeTo(stackDir);
         Files.writeString(
-                stackDir.resolve("compose.override.yaml"),
+                stackDir.resolve(RUNNER_FILE),
                 composeOverride(project.files().get("compose.yaml"), wiring),
                 StandardCharsets.UTF_8);
 
@@ -107,7 +109,7 @@ public final class ConformanceRunner {
             // A run killed before its teardown leaves this project's volumes; their rows would leak in.
             compose(stackDir, projectName, "down", "-v", "--remove-orphans");
             compose(stackDir, projectName, "up", "-d", "--build");
-            if (!waitForCatalog()) {
+            if (!waitForReady()) {
                 System.err.println("[ERROR] api did not become ready within " + BOOT_TIMEOUT.toSeconds() + "s");
                 dumpLogs(stackDir, projectName);
                 return 1;
@@ -148,7 +150,7 @@ public final class ConformanceRunner {
         Map<String, Object> registry = Raw.record(
                 Yamls.newYaml().load(Files.readString(conformance.resolve("registry.yaml"))));
 
-        return new Differ(registry, target).report(normalized, golden) + expectationFailures;
+        return new Differ(Raw.list(registry.get("divergences")), target).report(normalized, golden) + expectationFailures;
     }
 
     /**
@@ -174,7 +176,7 @@ public final class ConformanceRunner {
         Set<String> out = new java.util.HashSet<>();
         for (var context : model.boundedContexts()) {
             for (var query : context.queries()) {
-                if (Raw.record(query.rawParameters().get("properties")).containsKey("sort")) {
+                if (query.parameters().has("sort")) {
                     out.add(context.name() + "/" + query.name());
                 }
             }
@@ -266,15 +268,7 @@ public final class ConformanceRunner {
                 HttpResponse<String> response = post(path, Observations.canonical(body));
                 Object parsed = parse(response.body());
 
-                // A step without `capture` still mints a target-specific id; it is masked under the
-                // step's own name (the oracle's rule), or no golden could hold it.
-                if (parsed instanceof Map<?, ?> map && map.get("id") instanceof String value) {
-                    if (step.containsKey("capture")) {
-                        captures.put(Raw.string(step.get("capture"), ""), value);
-                    } else if (!captures.containsValue(value)) {
-                        captures.put(name, value);
-                    }
-                }
+                Observations.capture(step, parsed, captures);
                 records.add(record("step", name, "POST " + Raw.string(step.get("post"), ""), response.statusCode(), parsed));
             } else if (step.containsKey("get")) {
                 String raw = Raw.string(step.get("get"), "");
@@ -284,49 +278,21 @@ public final class ConformanceRunner {
 
                 // A policy fires asynchronously, so a step may have to wait for its rows to land.
                 if (Raw.bool(step.getOrDefault("poll", false))) {
-                    long minRows = Long.parseLong(Raw.string(step.get("min_rows"), "1"));
                     long timeout = Long.parseLong(
                             Raw.string(step.get("poll_timeout"), String.valueOf(POLL_TIMEOUT.toSeconds())));
                     long deadline = System.nanoTime() + Duration.ofSeconds(timeout).toNanos();
-                    while (rowCount(parsed) < minRows && System.nanoTime() < deadline) {
+                    while (!Observations.hasRows(step, parsed) && System.nanoTime() < deadline) {
                         TimeUnit.SECONDS.sleep(1);
                         response = get(path);
                         parsed = parse(response.body());
                     }
                 }
 
-                if (step.containsKey("capture")) {
-                    captureFromRows(step, parsed, captures);
-                }
+                Observations.capture(step, parsed, captures);
                 records.add(record("step", name, "GET " + raw, response.statusCode(), parsed));
             }
         }
         return records;
-    }
-
-    private static int rowCount(Object parsed) {
-        return rows(parsed) instanceof List<?> rows ? rows.size() : 0;
-    }
-
-    /** The rows of a list answer: a bare array, or the {@code items} of the 0008 envelope. */
-    private static Object rows(Object parsed) {
-        return parsed instanceof Map<?, ?> envelope && envelope.get("items") instanceof List<?> items ? items : parsed;
-    }
-
-    private void captureFromRows(Map<String, Object> step, Object parsed, Map<String, String> captures) {
-        if (!(rows(parsed) instanceof List<?> rows)) {
-            return;
-        }
-        String field = Raw.string(step.get("capture_field"), "id");
-        List<Object> sorted = new ArrayList<>(rows);
-        sorted.sort((left, right) -> Observations.canonical(left).compareTo(Observations.canonical(right)));
-        for (Object row : sorted) {
-            Object value = Raw.record(row).get(field);
-            if (value instanceof String candidate && !captures.containsValue(candidate)) {
-                captures.put(Raw.string(step.get("capture"), ""), candidate);
-                return;
-            }
-        }
     }
 
     /** Poll every checkpoint until two consecutive identical reads, then record it. */
@@ -481,14 +447,8 @@ public final class ConformanceRunner {
         List<Map<String, Object>> out = new ArrayList<>(records.size());
         for (Map<String, Object> record : records) {
             Map<String, Object> normalized = new LinkedHashMap<>(record);
-            Object body = record.get("body");
-            normalized.put(
-                    "body",
-                    "events".equals(record.get("checkpoint")) || "GET _dev/events".equals(record.get("endpoint"))
-                            ? Observations.normalizeEventRows(body, captures)
-                            : Observations.sortItems(
-                                    Observations.sortIfList(Observations.camelizeKeys(Observations.mask(body, captures))),
-                                    !sortedQueries.contains(queryOf(Raw.string(record.get("endpoint"), "")))));
+            String endpoint = Raw.string(record.get("endpoint"), "");
+            normalized.put("body", Observations.normalize(endpoint, sortedQueries.contains(queryOf(endpoint)), record.get("body"), captures));
             out.add(normalized);
         }
         return out;
@@ -539,11 +499,11 @@ public final class ConformanceRunner {
         return "http://localhost:" + port;
     }
 
-    private boolean waitForCatalog() throws InterruptedException {
+    private boolean waitForReady() throws InterruptedException {
         long deadline = System.nanoTime() + BOOT_TIMEOUT.toNanos();
         while (System.nanoTime() < deadline) {
             try {
-                if (get("_dev/catalog").statusCode() == 200) {
+                if (get("health/ready").statusCode() == 200) {
                     return true;
                 }
             } catch (IOException ignored) {
@@ -592,7 +552,7 @@ public final class ConformanceRunner {
 
     private String compose(Path directory, String projectName, String... arguments) throws Exception {
         List<String> command = new ArrayList<>(
-                List.of("docker", "compose", "-p", projectName, "-f", "compose.yaml", "-f", "compose.override.yaml"));
+                List.of("docker", "compose", "-p", projectName, "-f", "compose.yaml", "-f", "compose.override.yaml", "-f", RUNNER_FILE));
         command.addAll(List.of(arguments));
 
         Process process = new ProcessBuilder(command)

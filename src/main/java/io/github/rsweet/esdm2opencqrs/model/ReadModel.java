@@ -13,14 +13,12 @@ public record ReadModel(
         Map<String, String> annotations) {
 
     /** One entry of a read model's {@code projections}: which event feeds the read model. */
-    public record Projection(String aggregate, String event, String rule) {}
+    public record Projection(String boundedContext, String aggregate, String event, String rule) {}
 
-    public boolean projectsEvent(String event) {
-        return projections.stream().anyMatch(p -> p.event().equals(event));
-    }
-
-    public List<String> projectedAggregates() {
-        return projections.stream().map(Projection::aggregate).distinct().toList();
+    /** The column that addresses a row: the identity, else the first one. */
+    public String key() {
+        return columns.fields().stream().filter(Field::identity).findFirst().or(() -> columns.fields().stream().findFirst())
+                .map(Field::name).orElse("id");
     }
 
     public String annotation(String key) {

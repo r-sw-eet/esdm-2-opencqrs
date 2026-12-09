@@ -1,10 +1,5 @@
 package {{pkg}}.support;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.attribute.FileTime;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -17,14 +12,16 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.stereotype.Component;
 
 /**
- * Boot and the worker role. Every role probes its stores first and exits on a configuration error, then
- * creates the cursors it lacks; only the worker runs the subscriptions, one thread each.
+ * Boot and the worker role. Every role probes its stores first and exits on a configuration error; only the worker
+ * upgrades the rows, creates the cursors it lacks and runs the subscriptions, one thread each.
  */
 @Component
 public class Worker implements InitializingBean, SmartLifecycle {
 
-    /** How often the worker marks itself alive while its feeds run. */
-    public static final long HEARTBEAT_EVERY_MS = 5_000;
+    /** A boot step that fails this often in a way no waiting gets past ends the process. */
+    public static final int BOOT_ATTEMPTS = 3;
+    /** The feeds have STOP_DEADLINE_MS of their own; this is what all threads together get. */
+    private static final long JOIN_MS = 10_000;
 
     private static final Logger log = LoggerFactory.getLogger(Worker.class);
 
@@ -35,7 +32,7 @@ public class Worker implements InitializingBean, SmartLifecycle {
     private final Cursor cursor;
     private final List<Thread> threads = new ArrayList<>();
     private volatile boolean running;
-    private volatile Thread heartbeat;
+    private final Heartbeat heartbeat;
 
     public Worker(List<Subscription.Definition> definitions, Store store, MongoTemplate mongo, Registry registry,
             Cursor cursor, Subscription.Decoder decoder) {
@@ -44,15 +41,31 @@ public class Worker implements InitializingBean, SmartLifecycle {
         this.mongo = mongo;
         this.registry = registry;
         this.cursor = cursor;
+        this.heartbeat = new Heartbeat(mongo.getDb());
     }
 
     /** Runs while the context starts, so neither role serves or reads before its stores answered. */
     @Override
     public void afterPropertiesSet() throws InterruptedException {
         if (Roles.works()) {
-            clearHeartbeat();
+            Heartbeat.clear();
         }
         probeStores();
+        // Before the upgrade of rows: a long one must not look like a dead worker.
+        if (Roles.works()) {
+            heartbeat.start();
+        }
+        probe("readStore", () -> {
+            new Upgrade(mongo.getDb()).ensureIndexes(ReadModels.ALL);
+            definitions.forEach(Subscription.Definition::prepare);
+        });
+        if (Roles.works()) {
+            probe("readStore rows", () -> new Upgrade(mongo.getDb()).run(ReadModels.ALL));
+            probe("start positions", this::startPositions);
+        }
+    }
+
+    private void startPositions() {
         Map<String, Subscription.Start> starts = new LinkedHashMap<>();
         for (Subscription.Definition definition : definitions) {
             if (definition.formerId() != null) {
@@ -61,6 +74,7 @@ public class Worker implements InitializingBean, SmartLifecycle {
             starts.put(definition.id(), definition.start());
         }
         cursor.ensure(starts, store::head);
+        cursor.check(starts.keySet(), store);
     }
 
     /** A store refused this app's configuration: the process ends with {@value #EXIT_CONFIG}. */
@@ -89,8 +103,15 @@ public class Worker implements InitializingBean, SmartLifecycle {
         mongo.getDb().listCollectionNames().first();
     }
 
-    // Only a configuration error ends the boot; anything else (a store not up yet, a stray answer) is waited out.
+    /** Logs a configuration error that an operator has to fix, and gives the exception that ends the process for it. */
+    public static Misconfigured misconfigured(String name, String why) {
+        log.error("configuration error: {}: {}", name, why);
+        return new Misconfigured("the " + name + " has no usable configuration", null);
+    }
+
+    // A store that is not up yet is waited out, a refused configuration ends the boot at once, anything else at its third time.
     static void probe(String name, Runnable call) throws InterruptedException {
+        int counted = 0;
         for (int attempt = 1; ; attempt++) {
             try {
                 call.run();
@@ -99,6 +120,10 @@ public class Worker implements InitializingBean, SmartLifecycle {
                 if (Failure.misconfigured(failure)) {
                     log.error("configuration error: {}: {}", name, Failure.describe(failure));
                     throw new Misconfigured("the " + name + " refuses this app's configuration", failure);
+                }
+                if (Failure.classify(failure) != Failure.Kind.TRANSIENT && ++counted == BOOT_ATTEMPTS) {
+                    log.error("boot failed: {}: {}", name, Failure.describe(failure), Failure.loggable(failure));
+                    throw new IllegalStateException("boot failed: " + name, failure);
                 }
                 long delay = Failure.delay(attempt);
                 log.warn("waiting for {} ({}), probing again in {} ms: {}", name, attempt, delay, Failure.describe(failure));
@@ -113,14 +138,15 @@ public class Worker implements InitializingBean, SmartLifecycle {
         if (!Roles.works()) {
             return;
         }
-        heartbeat = Thread.ofPlatform().name("worker-heartbeat").daemon(true).start(this::beat);
-        threads.add(heartbeat);
+        threads.add(Thread.ofPlatform().name("worker-deletes").daemon(true).start(this::forgetDeletes));
+        definitions.forEach(Subscription.Definition::begin);
         for (Subscription.Definition definition : definitions) {
             Subscription subscription = new Subscription(definition, store, registry, cursor);
             Thread thread = Thread.ofPlatform().name(definition.id()).daemon(false).start(() -> {
                 while (true) {
                     try {
                         subscription.run();
+                        ended(definition.id(), new IllegalStateException("it returned"));
                     } catch (InterruptedException | Failure.Stopped stopped) {
                         if (!running) {
                             return;
@@ -148,64 +174,74 @@ public class Worker implements InitializingBean, SmartLifecycle {
         log.info("worker runs {} subscriptions", definitions.size());
     }
 
-    /** A feed never ends on its own: one that did stops the beat and the process, which the restart policy brings back. */
-    private void ended(String id, Throwable failure) {
-        Thread beating = heartbeat;
-        if (beating != null) {
-            beating.interrupt();
-            try {
-                beating.join(HEARTBEAT_EVERY_MS);
-            } catch (InterruptedException stopping) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        clearHeartbeat();
-        log.error("CRITICAL: The feed of {} ended: {}", id, Failure.describe(failure), Failure.loggable(failure));
-        // Exits from a thread of its own: the shutdown hook joins every feed thread, this one included.
-        Thread.ofPlatform().name("worker-exit").start(() -> System.exit(1));
-    }
-
-    /** A beat of an earlier run must not vouch for this one before its feeds run. */
-    public static void clearHeartbeat() {
-        try {
-            Files.deleteIfExists(Path.of(Roles.HEARTBEAT));
-        } catch (IOException e) {
-            log.warn("worker could not clear its heartbeat: {}", e.toString());
-        }
-    }
-
-    private void beat() {
-        Path file = Path.of(Roles.HEARTBEAT);
+    private void forgetDeletes() {
         try {
             while (running) {
                 try {
-                    if (!Files.exists(file)) {
-                        Files.createFile(file);
-                    }
-                    Files.setLastModifiedTime(file, FileTime.from(Instant.now()));
-                } catch (IOException e) {
-                    log.warn("worker could not mark itself alive: {}", e.toString());
+                    Rows.forgetDeletes(mongo.getDb(), ReadModels.ALL, cursor);
+                } catch (RuntimeException failure) {
+                    log.warn("old deletes were not cleared, the next round tries it again: {}", Failure.describe(failure));
                 }
-                Thread.sleep(HEARTBEAT_EVERY_MS);
+                Thread.sleep(Rows.DELETED_SWEEP_MS);
             }
         } catch (InterruptedException stopped) {
             // shutting down
         }
     }
 
+    /** A feed never ends on its own: one that did stops the beat and the process, which the restart policy brings back. */
+    private void ended(String id, Throwable failure) {
+        if (!running) {
+            return;
+        }
+        heartbeat.stop();
+        Heartbeat.clear();
+        log.error("CRITICAL: The feed of {} ended: {}", id, Failure.describe(failure), Failure.loggable(failure));
+        // From a thread of its own: an exit waits for hooks, and this thread may be one that a stop waits for.
+        Thread.ofPlatform().name("worker-exit").start(() -> Stop.exit(1));
+    }
+
+    /** Ends the marks of life, for who uses the beans without running the worker. */
+    void silence() {
+        heartbeat.stop();
+    }
+
     @Override
     public void stop() {
         running = false;
         threads.forEach(Thread::interrupt);
-        for (Thread thread : threads) {
-            try {
-                thread.join(10_000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
+        definitions.forEach(definition -> threads.add(Thread.ofPlatform().daemon().name(definition.id() + "-stop").start(definition::stop)));
+        long deadline = System.nanoTime() + JOIN_MS * 1_000_000;
+        try {
+            for (Thread thread : threads) {
+                thread.join(Math.max(1, (deadline - System.nanoTime()) / 1_000_000));
+                if (thread.isAlive()) {
+                    log.warn("{} did not end in time, the stores are closed under it", thread.getName());
+                }
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
+        heartbeat.stop();
         threads.clear();
+    }
+
+    /** In a thread of its own: with both roles in one process the worker and the HTTP side stop at the same time. */
+    @Override
+    public void stop(Runnable done) {
+        Thread.ofPlatform().name("worker-stop").start(() -> {
+            try {
+                stop();
+            } finally {
+                done.run();
+            }
+        });
+    }
+
+    /** The phase in which the web server finishes its requests. */
+    @Override
+    public int getPhase() {
+        return DEFAULT_PHASE - 1_024;
     }
 
     @Override

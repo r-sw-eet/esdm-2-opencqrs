@@ -6,8 +6,9 @@ import app.todo.write.tasks.task.events.TaskCompletionChangedEvent;
 import app.todo.write.tasks.task.events.TaskDeletedEvent;
 import app.todo.support.Rows;
 import app.todo.support.Subscription;
-import org.springframework.data.mongodb.core.MongoTemplate;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.stereotype.Component;
 
 /** Projection {@code tasks}: rows apply side by side, one row's events in stream order. */
@@ -22,10 +23,10 @@ public class TasksProjector implements Subscription.Definition {
             Map.entry("todo.task.task-completion-changed", TaskCompletionChangedEvent.class),
             Map.entry("todo.task.task-deleted", TaskDeletedEvent.class));
 
-    private final Rows<TasksRow> rows;
+    private final Rows rows;
 
     public TasksProjector(MongoTemplate mongo) {
-        this.rows = new Rows<>(mongo, TasksRow.class);
+        this.rows = new Rows(mongo.getDb(), TasksRows.MODEL);
     }
 
     @Override
@@ -55,7 +56,7 @@ public class TasksProjector implements Subscription.Definition {
 
     @Override
     public void handle(Object event, Subscription.Event raw) {
-        Rows.at(raw.position(), () -> projectTasks(event));
+        projectTasks(event, raw.position());
     }
 
     /** The row an event touches: its lane key. */
@@ -69,32 +70,36 @@ public class TasksProjector implements Subscription.Definition {
         };
     }
 
-    public void projectTasks(Object event) {
+    public void projectTasks(Object event, long position) {
         switch (event) {
-            case TaskAddedEvent e -> onTaskAdded(e);
-            case TaskRenamedEvent e -> onTaskRenamed(e);
-            case TaskCompletionChangedEvent e -> onTaskCompletionChanged(e);
-            case TaskDeletedEvent e -> onTaskDeleted(e);
+            case TaskAddedEvent e -> onTaskAdded(e, position);
+            case TaskRenamedEvent e -> onTaskRenamed(e, position);
+            case TaskCompletionChangedEvent e -> onTaskCompletionChanged(e, position);
+            case TaskDeletedEvent e -> onTaskDeleted(e, position);
             default -> {}
         }
     }
 
-    void onTaskAdded(TaskAddedEvent event) {
-        rows.upsert(new TasksRow(event.id(), event.title(), false));
+    void onTaskAdded(TaskAddedEvent event, long position) {
+        Map<String, Object> columns = new LinkedHashMap<>();
+        Rows.insert(columns, "title", event.title(), "");
+        Rows.insert(columns, "completed", null, false);
+        rows.upsert(event.id(), columns, position);
     }
 
-    void onTaskRenamed(TaskRenamedEvent event) {
-        rows.find(event.id())
-                .ifPresent(row -> rows.upsert(new TasksRow(row.id(), event.title(), row.completed())));
+    void onTaskRenamed(TaskRenamedEvent event, long position) {
+        Map<String, Object> columns = new LinkedHashMap<>();
+        Rows.state(columns, "title", event.title());
+        rows.update(event.id(), columns, position);
     }
 
-    void onTaskCompletionChanged(TaskCompletionChangedEvent event) {
-        rows.find(event.id())
-                .ifPresent(row -> rows.upsert(new TasksRow(row.id(), row.title(), event.completed())));
+    void onTaskCompletionChanged(TaskCompletionChangedEvent event, long position) {
+        Map<String, Object> columns = new LinkedHashMap<>();
+        Rows.state(columns, "completed", event.completed());
+        rows.update(event.id(), columns, position);
     }
 
-    void onTaskDeleted(TaskDeletedEvent event) {
-        rows.delete(event.id());
+    void onTaskDeleted(TaskDeletedEvent event, long position) {
+        rows.delete(event.id(), position);
     }
-
 }

@@ -1,17 +1,17 @@
 package {{pkg}}.support;
 
+import com.mongodb.ErrorCategory;
+import com.mongodb.MongoWriteException;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.UpdateOptions;
-import com.mongodb.client.model.Updates;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.locks.ReentrantLock;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 
@@ -42,22 +42,55 @@ public class Registry {
      * A halted process manager instance as /health lists it: {@code command} is the outbox entry that failed
      * ({@code {id, type}}), or null when the instance halted on an incoming event, which {@code event} names.
      */
-    public record HaltedProcess(String id, String instance, Map<String, Object> command, EventRef event, String error, int attempts,
+    public record HaltedProcess(String id, String instance, EventRef command,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) EventRef event, String error, int attempts,
             String since) {}
 
     /** A subscription that has retried a transient failure for longer than {@link #DEGRADED_AFTER_MS}. */
     public record Degraded(String id, String since, String error) {}
 
-    private final MongoCollection<Document> subscriptions;
-    private final MongoDatabase database;
-    // Process manager subscription id -> the collection holding its instances.
-    private final Map<String, String> processes = new ConcurrentSkipListMap<>();
-    // Events of this process whose failures are on record, so a pass clears them; every other pass writes nothing.
-    private final Set<String> marked = ConcurrentHashMap.newKeySet();
-    // The events shown as retrying in the current outage of a subscription: each is written once, not per retry.
-    private final Map<String, Set<String>> outage = new ConcurrentHashMap<>();
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(Registry.class);
 
+    /** One event in trouble as this process knows it; {@code still}: no failure, it has no answer yet. */
+    private record Trouble(String state, EventRef event, String error, int attempts, String since, boolean still) {
+
+        // Event ids are positions; a failed read is shown under the cursor it reads after.
+        long position() {
+            try {
+                return Long.parseLong(event.id());
+            } catch (NumberFormatException start) {
+                return -1;
+            }
+        }
+
+        Document fields() {
+            return new Document("state", state).append("event_id", event.id()).append("event_type", event.type())
+                    .append("error", error).append("attempts", attempts).append("since", since);
+        }
+    }
+
+    /**
+     * What this process knows of one subscription. The lock is held over the write too, so a later state never
+     * lands before an earlier one; nothing that holds a connection ever waits for it.
+     */
+    private static final class Memory {
+        final ReentrantLock lock = new ReentrantLock();
+        final Map<String, Integer> failures = new ConcurrentHashMap<>();
+        final Map<String, Trouble> troubles = new ConcurrentHashMap<>();
+        // The trouble the store shows, as key, state and attempts.
+        String shown;
+        volatile boolean leftRetrying;
+        volatile boolean halted;
+        boolean gone;
+
+        Trouble oldest() {
+            return troubles.values().stream().min(java.util.Comparator.comparingLong(Trouble::position)).orElse(null);
+        }
+    }
+
+    private final MongoCollection<Document> subscriptions;
+    private final MongoDatabase database;
+    private final Map<String, Memory> memories = new ConcurrentHashMap<>();
     // The subscriptions this app declares, sorted; null lists every stored row (a store read without the app's model).
     private final List<String> declared;
 
@@ -77,159 +110,282 @@ public class Registry {
         return declared == null || declared.contains(id);
     }
 
-    private static String now() {
-        return Instant.now().toString();
-    }
-
     private static Bson byId(String id) {
         return Filters.eq("_id", id);
     }
 
-    private static String mark(String id, String eventId) {
-        return id + "\u0000" + eventId;
+    private static Bson live(String id) {
+        return Filters.and(byId(id), Filters.ne("state", "halted"));
     }
 
-    // An event id as a field name: Mongo keys may not hold a dot or start with a dollar sign.
-    static String field(String eventId) {
-        return "failures." + eventId.replace("%", "%25").replace(".", "%2E").replace("$", "%24");
+    // A failed read is counted apart from an event of the same number.
+    private static String key(EventRef event) {
+        return (READ_AFTER.equals(event.type()) ? "read:" : "") + event.id();
     }
 
-    /** Called by every subscribing component at startup, so the listing shows it before its first event. */
+    private static String shown(Trouble trouble) {
+        return trouble == null ? "" : key(trouble.event()) + "/" + trouble.state() + "/" + trouble.attempts();
+    }
+
+    private Memory memory(String id) {
+        return memories.computeIfAbsent(id, none -> new Memory());
+    }
+
+    /** Writes until the store takes it: a count or a halt that is lost would give an event fresh attempts. */
+    private static void durably(Runnable write) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                write.run();
+                return;
+            } catch (RuntimeException failure) {
+                if (Failure.interrupted(failure)) {
+                    throw failure;
+                }
+                if (Failure.classify(failure) != Failure.Kind.TRANSIENT) {
+                    log.error("a failure record was not stored: {}", Failure.describe(failure));
+                }
+                pause(attempt);
+            }
+        }
+    }
+
+    private static void pause(int attempt) {
+        try {
+            Failure.pause.sleep(Failure.delay(attempt));
+        } catch (InterruptedException stopping) {
+            Thread.currentThread().interrupt();
+            throw new Failure.Stopped("stopped while the read store was out of reach");
+        }
+    }
+
+    /** Loads what the store keeps of a subscription: its halt and the failures counted so far. */
     public void register(String id) {
-        subscriptions.updateOne(byId(id),
-                Updates.combine(Updates.setOnInsert("id", id), Updates.setOnInsert("state", "running"),
-                        Updates.setOnInsert("since", now()), Updates.setOnInsert("attempts", 0)),
-                new UpdateOptions().upsert(true));
+        older(id);
         Document document = subscriptions.find(byId(id)).first();
-        if (document != null && document.get("failures") instanceof Document failures) {
-            failures.keySet().forEach(eventId -> marked.add(mark(id, eventId.replace("%2E", ".").replace("%24", "$").replace("%25", "%"))));
+        Memory memory = new Memory();
+        memory.halted = document != null && "halted".equals(document.getString("state"));
+        memory.leftRetrying = document != null && "retrying".equals(document.getString("state"));
+        if (document != null && document.get("failures") instanceof Document counts) {
+            counts.forEach((key, count) -> memory.failures.put(key, ((Number) count).intValue()));
         }
-        // A retry that was going on when the process ended is not going on now; a halt stays.
-        subscriptions.updateOne(Filters.and(byId(id), Filters.eq("state", "retrying")),
-                Updates.combine(Updates.set("state", "running"), Updates.set("since", now()), Updates.unset("retryingSince")));
+        memories.put(id, memory);
     }
 
-    /** Called by a process manager at startup with the collection of its instances. */
-    public void registerProcess(String id, String collection) {
-        processes.put(id, collection);
+    // The release before kept the count of a failed read under the bare cursor, and a skip as an order of its own.
+    private void older(String id) {
+        Document document = subscriptions.find(Filters.and(byId(id), Filters.or(Filters.exists("skip"), Filters.exists("event_pos"),
+                Filters.exists("retryingSince")))).first();
+        if (document == null) {
+            return;
+        }
+        Document unset = new Document("skip", "").append("event_pos", "").append("retryingSince", "").append("id", "");
+        Document update = new Document("$unset", unset);
+        String event = document.getString("event_id");
+        if (READ_AFTER.equals(document.getString("event_type")) && event != null) {
+            String now = event.equals("-1") ? "start" : event;
+            update.append("$set", new Document("event_id", now));
+            if (document.get("failures") instanceof Document counts && counts.get(event) != null) {
+                update.append("$rename", new Document("failures." + event, "failures.read:" + now));
+            }
+        }
+        if (document.getString("skip") != null) {
+            update.append("$addToSet", new Document("skipped", document.getString("skip")));
+        }
+        subscriptions.updateOne(byId(id), update);
     }
 
-    /** A transient failure is being retried: shown, never counted. Best effort, since the store may be what is gone. */
-    public void retrying(String id, EventRef event, String error) {
-        if (outage.getOrDefault(id, Set.of()).contains(event.id())) {
+    /** Forgets what this process knew of a subscription that was repaired; it starts over from the store. */
+    public void forget(String id) {
+        memories.remove(id);
+    }
+
+    /** The failures counted so far on this event, by this process or one before it. */
+    public int failuresOf(String id, EventRef event) {
+        return memory(id).failures.getOrDefault(key(event), 0);
+    }
+
+    /** True when the event shows a failure or a standstill, which {@link #passed} has to clear. */
+    public boolean isTroubled(String id, EventRef event) {
+        Memory memory = memory(id);
+        return memory.troubles.containsKey(key(event)) || memory.failures.containsKey(key(event));
+    }
+
+    private static Trouble remember(Memory memory, EventRef event, String state, String error, int attempts, String since, boolean still) {
+        Trouble before = memory.troubles.get(key(event));
+        Trouble trouble = new Trouble(state, event, error, attempts,
+                before != null && before.state().equals(state) ? before.since() : since, still);
+        memory.troubles.put(key(event), trouble);
+        return trouble;
+    }
+
+    // Best effort, since the store may be the one away: a state that was not written is written with the next one.
+    private void show(String id, Memory memory) {
+        Trouble trouble = memory.oldest();
+        if (memory.halted || shown(trouble).equals(memory.shown)) {
             return;
         }
         try {
-            subscriptions.updateOne(shown(id, event), Updates.combine(
-                    Updates.set("state", "retrying"),
-                    pos(event),
-                    Updates.set("event_id", event.id()),
-                    Updates.set("event_type", event.type()),
-                    Updates.set("error", error)));
-            subscriptions.updateOne(Filters.and(byId(id), Filters.exists("retryingSince", false)),
-                    Updates.combine(Updates.set("retryingSince", now()), Updates.set("since", now())));
-            marked.add(mark(id, event.id()));
-            outage.computeIfAbsent(id, shown -> ConcurrentHashMap.newKeySet()).add(event.id());
+            subscriptions.updateOne(live(id), new Document("$set", trouble.fields()));
+            memory.shown = shown(trouble);
         } catch (RuntimeException unavailable) {
-            // the status store is out of reach too; the retry goes on and is shown once it is back
+            memory.shown = null;
+            log.debug("the status of {} was not stored: {}", id, Failure.describe(unavailable));
         }
     }
 
-    /** One more failure that is not transient, stored before the pause; returns the attempts on this event. */
-    public synchronized int failed(String id, EventRef event, String error) {
-        outage.remove(id);
-        Document after = subscriptions.findOneAndUpdate(byId(id),
-                Updates.inc(field(event.id()), 1),
-                new com.mongodb.client.model.FindOneAndUpdateOptions().upsert(true)
-                        .returnDocument(com.mongodb.client.model.ReturnDocument.AFTER));
-        marked.add(mark(id, event.id()));
-        int attempts = ((Number) ((Document) after.get("failures")).get(field(event.id()).substring("failures.".length())))
-                .intValue();
-        subscriptions.updateOne(shown(id, event), Updates.combine(
-                Updates.set("state", "retrying"),
-                pos(event),
-                Updates.set("event_id", event.id()),
-                Updates.set("event_type", event.type()),
-                Updates.set("error", error),
-                Updates.set("attempts", attempts),
-                Updates.unset("retryingSince")));
-        if (attempts == 1) {
-            subscriptions.updateOne(Filters.and(byId(id), Filters.ne("state", "halted"), Filters.eq("event_id", event.id())),
-                    Updates.set("since", now()));
-        }
-        return attempts;
-    }
-
-    // Lanes retry side by side: the status names the oldest event in trouble, where the cursor waits.
-    private org.bson.conversions.Bson shown(String id, EventRef event) {
-        Long position = position(event.id());
-        return Filters.and(byId(id), Filters.ne("state", "halted"), Filters.or(Filters.ne("state", "retrying"),
-                Filters.exists("event_pos", false),
-                position == null ? Filters.exists("_id") : Filters.gte("event_pos", position)));
-    }
-
-    private static org.bson.conversions.Bson pos(EventRef event) {
-        Long position = position(event.id());
-        return position == null ? Updates.unset("event_pos") : Updates.set("event_pos", position);
-    }
-
-    // Both stores number their events; any other id is still counted, only not ordered.
-    static Long position(String id) {
+    /** A transient failure is being retried: shown, never counted. */
+    public void retrying(String id, EventRef event, String error, int attempts) {
+        Memory memory = memory(id);
+        memory.lock.lock();
         try {
-            return Long.parseLong(id);
-        } catch (NumberFormatException notANumber) {
-            return null;
+            Trouble before = memory.troubles.get(key(event));
+            if (before != null && before.still()) {
+                memory.shown = null;
+            }
+            remember(memory, event, "retrying", error, attempts, Times.now(), false);
+            show(id, memory);
+        } finally {
+            memory.lock.unlock();
         }
     }
 
-    /** The event passed: its count is dropped, and the status it names is cleared. */
-    public void passed(String id, EventRef event) {
-        outage.remove(id);
-        if (!marked.remove(mark(id, event.id()))) {
+    /** An event without an answer since {@code since}: shown like a retry until it passes or fails, never counted. */
+    public void standstill(String id, EventRef event, String error, java.time.Instant since) {
+        Memory memory = memory(id);
+        if (!memory.lock.tryLock()) {
             return;
         }
-        subscriptions.updateOne(byId(id), Updates.unset(field(event.id())));
-        subscriptions.updateOne(
-                Filters.and(byId(id), Filters.eq("state", "retrying"), Filters.eq("event_id", event.id())),
-                Updates.combine(Updates.set("state", "running"), Updates.set("since", now()), Updates.set("attempts", 0),
-                        Updates.unset("event_id"), Updates.unset("event_pos"), Updates.unset("event_type"), Updates.unset("error"),
-                        Updates.unset("retryingSince")));
+        try {
+            Trouble before = memory.troubles.get(key(event));
+            if (before != null && (!before.still() || memory.shown != null)) {
+                return;
+            }
+            if (before == null) {
+                log.error("CRITICAL: subscription {} stands still at event {} ({}): {}", id, event.id(), event.type(), error);
+            }
+            remember(memory, event, "retrying", error, 0, Times.text(since), true);
+            show(id, memory);
+        } finally {
+            memory.lock.unlock();
+        }
+    }
+
+    /** A counted failure: its count is stored before the next attempt, so a restart does not give fresh attempts. */
+    public void failed(String id, EventRef event, String error, int attempts) {
+        Memory memory = memory(id);
+        memory.lock.lock();
+        try {
+            remember(memory, event, "retrying", error, attempts, Times.now(), false);
+            memory.failures.put(key(event), attempts);
+            if (memory.halted) {
+                return;
+            }
+            Trouble shown = memory.oldest();
+            memory.shown = shown(shown);
+            durably(() -> subscriptions.updateOne(live(id),
+                    new Document("$set", shown.fields().append("failures." + key(event), attempts))));
+        } finally {
+            memory.lock.unlock();
+        }
+    }
+
+    /** The event passed after a failure: the subscription shows the next trouble it still has, or running. */
+    public void passed(String id, EventRef event) {
+        Memory memory = memory(id);
+        memory.lock.lock();
+        try {
+            boolean counted = memory.failures.remove(key(event)) != null;
+            memory.troubles.remove(key(event));
+            if (memory.halted) {
+                return;
+            }
+            Trouble next = memory.oldest();
+            memory.shown = shown(next);
+            Document update = new Document("$set", next == null ? Cursor.running() : next.fields());
+            if (counted) {
+                update.append("$unset", new Document("failures." + key(event), ""));
+            }
+            // A lost write would show "retrying" until the next failure.
+            durably(() -> subscriptions.updateOne(live(id), update));
+        } finally {
+            memory.lock.unlock();
+        }
+    }
+
+    /** The feed is open: a "retrying" that a stopped worker left behind ends without a new event. */
+    public void connected(String id) {
+        Memory memory = memory(id);
+        memory.lock.lock();
+        try {
+            if (memory.leftRetrying && memory.troubles.isEmpty()) {
+                durably(() -> subscriptions.updateOne(Filters.and(byId(id), Filters.eq("state", "retrying")),
+                        new Document("$set", Cursor.running())));
+            }
+            memory.leftRetrying = false;
+        } finally {
+            memory.lock.unlock();
+        }
+    }
+
+    /** The document of a subscription is gone, so nothing keeps its halt: the worker ends, and its next start makes it again. */
+    public static final class Gone extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        Gone(String id) {
+            super("the record of subscription " + id + " is gone from the read store");
+        }
     }
 
     /**
-     * A halt stays until a repair (ops retry or ops skip), a restart included. When two lanes halt, the
-     * oldest event is named: the cursor waits before it, so that is the one a skip must pass over.
+     * A halt stays until a repair (ops retry or ops skip), a restart included, and the first one of a feed stays.
+     * False when another worker has passed the event: nothing is halted, and the event is done.
      */
-    public void halt(String id, EventRef event, String error, int attempts) {
-        outage.remove(id);
-        Long position = position(event.id());
-        subscriptions.updateOne(Filters.and(byId(id), Filters.or(Filters.ne("state", "halted"),
-                Filters.exists("event_pos", false), position == null ? Filters.exists("_id") : Filters.gt("event_pos", position))),
-                Updates.combine(
-                Updates.set("state", "halted"),
-                position == null ? Updates.unset("event_pos") : Updates.set("event_pos", position),
-                Updates.set("event_id", event.id()),
-                Updates.set("event_type", event.type()),
-                Updates.set("error", error),
-                Updates.set("attempts", attempts),
-                Updates.set("since", now()),
-                Updates.unset("retryingSince")));
+    public boolean halt(String id, EventRef event, String error, int attempts) {
+        Memory memory = memory(id);
+        memory.lock.lock();
+        try {
+            Trouble trouble = remember(memory, event, "halted", error, attempts, Times.now(), false);
+            memory.failures.put(key(event), attempts);
+            if (memory.halted) {
+                return true;
+            }
+            // A failed read names the cursor it read after, which no other worker can pass over for this one.
+            Bson open = READ_AFTER.equals(event.type()) ? live(id) : Filters.and(live(id), Filters.ne("skipped", event.id()),
+                    Filters.or(Filters.lt("position", trouble.position()), Filters.eq("position", null)));
+            boolean[] halted = {false};
+            durably(() -> {
+                halted[0] = subscriptions.updateOne(open, new Document("$set", trouble.fields().append("failures." + key(event), attempts)))
+                        .getMatchedCount() > 0;
+                if (!halted[0]) {
+                    Document stored = subscriptions.find(byId(id)).first();
+                    halted[0] = stored == null || "halted".equals(stored.getString("state"));
+                    memory.gone = stored == null;
+                }
+            });
+            if (memory.gone) {
+                throw new Gone(id);
+            }
+            if (!halted[0]) {
+                log.warn("subscription {} does not halt at event {} ({}), which another worker has passed: {}", id, event.id(), event.type(), error);
+                return false;
+            }
+            memory.halted = true;
+            memory.shown = shown(trouble);
+            return true;
+        } finally {
+            memory.lock.unlock();
+        }
     }
 
-    /**
-     * A process manager instance halts; written on its own, outside the step that failed. A failure on the first
-     * event creates the record from {@code fresh} (a fresh instance's fields), so the halt is never lost.
-     */
-    public void haltProcess(String collection, String key, Map<String, Object> command, EventRef event, String error,
-            int attempts, Document fresh) {
-        Document insert = new Document(fresh);
-        insert.remove("_id");
-        insert.remove("halted");
-        database.getCollection(collection).updateOne(Filters.eq("_id", key),
-                Updates.combine(
-                        Updates.set("halted", haltRecord(command, event, error, attempts)),
-                        Updates.combine(insert.entrySet().stream().map(field -> Updates.setOnInsert(field.getKey(), field.getValue())).toList())),
-                new UpdateOptions().upsert(true));
+    /** True while this process reads and handles the subscription without a failure. */
+    public boolean running(String id) {
+        Memory memory = memories.get(id);
+        return memory != null && !memory.halted && !memory.leftRetrying && memory.troubles.isEmpty();
+    }
+
+    public boolean isHalted(String id) {
+        Document document = subscriptions.find(byId(id)).first();
+        return document != null && "halted".equals(document.getString("state"));
     }
 
     /**
@@ -244,169 +400,239 @@ public class Registry {
         if (halted == null || Boolean.FALSE.equals(halted)) {
             return null;
         }
-        Map<String, Object> command = null;
+        EventRef command = null;
         if (instance.get("outbox") instanceof List<?> outbox && !outbox.isEmpty() && outbox.get(0) instanceof Map<?, ?> head) {
-            command = new java.util.LinkedHashMap<>();
-            command.put("id", String.valueOf(head.get("id")));
-            Object type = head.get("command") != null ? head.get("command") : head.get("name");
-            command.put("type", type == null ? null : String.valueOf(type));
+            command = new EventRef(String.valueOf(head.get("id")), String.valueOf(head.get("command")));
         }
         String error = halted instanceof String text && !text.isBlank() ? text : "unknown";
         return haltRecord(command, null, error, Failure.DETERMINISTIC_ATTEMPTS);
     }
 
+    private static Document document(EventRef ref) {
+        return ref == null ? null : new Document("id", ref.id()).append("type", ref.type());
+    }
+
+    private static EventRef ref(Object stored) {
+        return stored instanceof Document held ? new EventRef(held.getString("id"), held.getString("type"))
+                : stored instanceof String id ? new EventRef(id, null) : null;
+    }
+
     /** The stored halt of an instance, in the shape /health reads back. */
-    public static Document haltRecord(Map<String, Object> command, EventRef event, String error, int attempts) {
-        return new Document("command", command == null ? null : new Document(command))
-                .append("event", event == null ? null : new Document("id", event.id()).append("type", event.type()))
-                .append("error", error).append("attempts", attempts).append("since", now());
+    private static Document haltRecord(EventRef command, EventRef event, String error, int attempts) {
+        return new Document("command", document(command)).append("event", document(event))
+                .append("error", error).append("attempts", attempts).append("since", Times.now());
     }
 
-
-    /** ops retry: a halted subscription runs again from its cursor, with a fresh count. */
-    public boolean retry(String id) {
-        outage.remove(id);
-        return subscriptions.updateOne(Filters.and(byId(id), Filters.in("state", "halted", "retrying")), Updates.combine(
-                Updates.set("state", "running"),
-                Updates.set("since", now()),
-                Updates.set("attempts", 0),
-                Updates.unset("failures"),
-                Updates.unset("event_id"), Updates.unset("event_pos"),
-                Updates.unset("event_type"),
-                Updates.unset("error"),
-                Updates.unset("retryingSince"))).getModifiedCount() == 1;
-    }
-
-    /** ops skip: only the event the subscription halted on is passed over, once, and only with this command. */
-    public boolean skip(String id, String eventId) {
-        outage.remove(id);
-        boolean skipped = subscriptions.updateOne(
-                Filters.and(byId(id), Filters.eq("state", "halted"), Filters.eq("event_id", eventId),
-                        Filters.ne("event_type", READ_AFTER)),
-                Updates.combine(
-                        Updates.set("skip", eventId),
-                        Updates.set("state", "running"),
-                        Updates.set("since", now()),
-                        Updates.set("attempts", 0),
-                        Updates.unset("failures"),
-                        Updates.unset("event_id"), Updates.unset("event_pos"),
-                        Updates.unset("event_type"),
-                        Updates.unset("error"))).getModifiedCount() == 1;
-        if (skipped) {
-            log.error("CRITICAL: subscription {} skips event {} by ops skip", id, eventId);
-        }
-        return skipped;
-    }
-
-    /** The event a repair told the subscription to pass over, or null. */
-    public String skipping(String id) {
-        Document document = subscriptions.find(byId(id)).first();
-        return document == null ? null : document.getString("skip");
-    }
-
-    /** The skipped event was passed over: the order is used up. */
-    public void skipped(String id, String eventId) {
-        subscriptions.updateOne(Filters.and(byId(id), Filters.eq("skip", eventId)), Updates.unset("skip"));
-    }
-
-    public boolean isHalted(String id) {
-        Document document = subscriptions.find(byId(id)).first();
-        return document != null && "halted".equals(document.getString("state"));
-    }
-
-    private static Status status(Document document) {
-        String state = document.getString("state") == null ? "running" : document.getString("state");
-        boolean stuck = !state.equals("running") && document.getString("event_id") != null;
-        Number attempts = (Number) document.get("attempts");
-        return new Status(
-                document.getString("_id"),
-                state,
-                stuck ? new EventRef(document.getString("event_id"), document.getString("event_type")) : null,
-                state.equals("running") ? null : document.getString("error"),
-                state.equals("running") || attempts == null ? 0 : attempts.intValue(),
-                document.getString("since"));
-    }
-
-    public List<Status> statuses() {
-        List<Status> all = new ArrayList<>();
-        if (declared == null) {
-            for (Document document : subscriptions.find().sort(new Document("_id", 1))) {
-                all.add(status(document));
+    /** Halts one live instance of a process manager. */
+    public static void haltProcess(MongoCollection<Document> instances, Bson live, Document insert, EventRef command, EventRef event,
+            String error, int attempts) {
+        try {
+            instances.updateOne(live, new Document("$set", new Document("halted", haltRecord(command, event, error, attempts)))
+                    .append("$setOnInsert", insert), new UpdateOptions().upsert(true));
+        } catch (MongoWriteException failure) {
+            // The instance is halted already: the first halt stays.
+            if (failure.getError().getCategory() != ErrorCategory.DUPLICATE_KEY) {
+                throw failure;
             }
-            return all;
         }
-        Map<String, Document> stored = new java.util.HashMap<>();
-        for (Document document : subscriptions.find(Filters.in("_id", declared))) {
+    }
+
+    /** A repair that does not fit what is stored; nothing was changed. */
+    public static final class Refused extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        public final String code;
+
+        Refused(String code, String message) {
+            super(message);
+            this.code = code;
+        }
+    }
+
+    private Status haltedStatus(String id) {
+        if (declared != null && !declared.contains(id)) {
+            throw new Refused("UNKNOWN_SUBSCRIPTION", "no subscription " + id + "; ops status lists them");
+        }
+        Status status = status(id, subscriptions.find(byId(id)).first());
+        if (!status.state().equals("halted")) {
+            throw notHalted(id);
+        }
+        return status;
+    }
+
+    private static Refused notHalted(String id) {
+        return new Refused("NOT_HALTED", id + " is not halted");
+    }
+
+    /** ops retry: the halted event is tried again with fresh attempts; the worker resumes without a restart. */
+    public EventRef retry(String id) {
+        EventRef event = haltedStatus(id).event();
+        if (subscriptions.updateOne(Filters.and(byId(id), Filters.eq("state", "halted")),
+                new Document("$set", Cursor.running()).append("$unset", new Document("failures", ""))).getMatchedCount() != 1) {
+            throw notHalted(id);
+        }
+        return event;
+    }
+
+    /** ops skip: the worker passes over this one event, and the cursor stays; a failed read has no event to pass over. */
+    public EventRef skip(String id, String eventId) {
+        EventRef event = haltedStatus(id).event();
+        if (!eventId.equals(event.id()) || READ_AFTER.equals(event.type()) || !eventId.matches("\\d+")) {
+            throw new Refused("WRONG_EVENT", READ_AFTER.equals(event.type())
+                    ? id + " is halted on a read, which has no event to pass over; ops retry reads again"
+                    : id + " is halted on " + event.id() + ", not on " + eventId);
+        }
+        if (subscriptions.updateOne(Filters.and(byId(id), Filters.eq("state", "halted"), Filters.eq("event_id", eventId)),
+                new Document("$set", Cursor.running()).append("$addToSet", new Document("skipped", eventId))
+                        .append("$unset", new Document("failures", ""))).getMatchedCount() != 1) {
+            throw notHalted(id);
+        }
+        log.error("CRITICAL: subscription {} skips event {} by ops skip", id, eventId);
+        return event;
+    }
+
+    private static Status status(String id, Document document) {
+        String since = document == null || document.getString("since") == null ? Times.now() : document.getString("since");
+        if (document == null || !List.of("retrying", "halted").contains(String.valueOf(document.getString("state")))) {
+            return new Status(id, "running", null, null, 0, since);
+        }
+        return new Status(id, document.getString("state"),
+                new EventRef(document.getString("event_id"), document.getString("event_type")), document.getString("error"),
+                document.get("attempts") instanceof Number attempts ? attempts.intValue() : 0, since);
+    }
+
+    /** Every subscription of the app as the store holds it, sorted by id. */
+    public List<Status> statuses() {
+        Map<String, Document> stored = new java.util.TreeMap<>();
+        for (Document document : declared == null ? subscriptions.find() : subscriptions.find(Filters.in("_id", declared))) {
             stored.put(document.getString("_id"), document);
         }
-        for (String id : declared) {
-            Document document = stored.get(id);
-            all.add(document != null ? status(document) : new Status(id, "running", null, null, 0, null));
+        return (declared == null ? stored.keySet() : declared).stream().map(id -> status(id, stored.get(id))).toList();
+    }
+
+    public static List<Status> halted(List<Status> all) {
+        return all.stream().filter(status -> status.state().equals("halted")).toList();
+    }
+
+    /** The subscriptions that have been retrying, or stood still, for longer than {@link #DEGRADED_AFTER_MS}. */
+    public static List<Degraded> degraded(List<Status> all) {
+        Instant limit = Times.clock.instant().minusMillis(DEGRADED_AFTER_MS);
+        return all.stream().filter(status -> status.state().equals("retrying") && Instant.parse(status.since()).isBefore(limit))
+                .map(status -> new Degraded(status.id(), status.since(), status.error())).toList();
+    }
+
+    /** What /health and ops status say about the subscriptions and the process manager instances. */
+    public record Report(List<Status> subscriptions, List<Status> haltedSubscriptions, List<Degraded> degraded,
+            List<HaltedProcess> haltedProcesses) {
+
+        public String feeds() {
+            return !haltedSubscriptions.isEmpty() ? "HALTED" : !degraded.isEmpty() ? "DEGRADED" : "OK";
         }
-        return all;
-    }
 
-    public List<Status> halted() {
-        return statuses().stream().filter(status -> status.state().equals("halted")).toList();
-    }
-
-    public List<Degraded> degraded() {
-        Instant limit = Instant.now().minusMillis(DEGRADED_AFTER_MS);
-        List<Degraded> out = new ArrayList<>();
-        for (Document document : subscriptions.find(Filters.eq("state", "retrying"))) {
-            if (!declares(document.getString("_id"))) {
-                continue;
-            }
-            String since = document.getString("retryingSince");
-            if (since != null && Instant.parse(since).isBefore(limit)) {
-                out.add(new Degraded(document.getString("_id"), since, document.getString("error")));
-            }
+        public String processes() {
+            return haltedProcesses.isEmpty() ? "OK" : "HALTED";
         }
-        return out;
     }
 
-    /** Every halted process manager instance, read from the store when asked. */
-    public List<HaltedProcess> haltedProcesses() {
-        return haltedProcesses(HALTED_LIST_CAP);
+    /** {@code cap}: at most this many halted instances per process manager, 0 for all. */
+    public Report report(int cap) {
+        List<Status> all = statuses();
+        return new Report(all, halted(all), degraded(all), haltedProcesses(cap));
     }
 
-    /** Every halted instance, for ops status. */
-    public List<HaltedProcess> allHaltedProcesses() {
-        return haltedProcesses(0);
-    }
+    private static final Bson HALTED_INSTANCE = Filters.nin("halted", null, false);
 
-    // Halted instances per manager by instance id, at most {@code cap} of each (0: all).
-    private List<HaltedProcess> haltedProcesses(int cap) {
+    /** The halted instances of every process manager by instance id, at most {@code cap} of each (0: all). */
+    public List<HaltedProcess> haltedProcesses(int cap) {
         List<HaltedProcess> all = new ArrayList<>();
-        processes.forEach((id, collection) -> {
-            for (Document instance : database.getCollection(collection)
-                    .find(Filters.and(Filters.exists("halted", true), Filters.nin("halted", false, null)))
-                    .sort(new Document("_id", 1)).limit(cap)) {
-                Document record = haltOf(instance);
-                if (record != null) {
-                    Number attempts = (Number) record.get("attempts");
-                    Map<String, Object> command = null;
-                    if (record.get("command") instanceof Document stored) {
-                        command = new java.util.LinkedHashMap<>();
-                        command.put("id", stored.get("id"));
-                        command.put("type", stored.get("type"));
-                    } else if (record.get("command") instanceof String legacy) {
-                        command = new java.util.LinkedHashMap<>();
-                        command.put("id", legacy);
-                        command.put("type", null);
-                    }
-                    EventRef event = record.get("event") instanceof Document stored
-                            ? new EventRef(stored.getString("id"), stored.getString("type")) : null;
-                    all.add(new HaltedProcess(id, String.valueOf(instance.get("_id")), command, event,
-                            record.getString("error"), attempts == null ? 0 : attempts.intValue(), record.getString("since")));
-                }
-            }
-        });
+        SubscriptionIds.PROCESSES.forEach(process -> all.addAll(haltedInstances(process, cap)));
         return all;
     }
 
-    /** The registered process managers: subscription id to instance collection. */
-    public Map<String, String> processes() {
-        return Map.copyOf(processes);
+    private List<HaltedProcess> haltedInstances(String process, int cap) {
+        List<HaltedProcess> all = new ArrayList<>();
+        for (Document instance : database.getCollection(instances(process)).find(HALTED_INSTANCE)
+                .projection(new Document("halted", 1).append("outbox", new Document("$slice", 1)))
+                .sort(new Document("_id", 1)).limit(cap)) {
+            Document record = haltOf(instance);
+            EventRef command = ref(record.get("command"));
+            all.add(new HaltedProcess(process, instance.getString("_id"), command, command == null ? ref(record.get("event")) : null,
+                    record.getString("error"), record.get("attempts") instanceof Number attempts ? attempts.intValue() : 0,
+                    record.getString("since")));
+        }
+        return all;
+    }
+
+    private static String instances(String process) {
+        return process.substring(0, process.length() - "_1".length());
+    }
+
+    /** What a repaired instance was halted on, and the events that wait in its inbox. */
+    public record Repaired(EventRef command, EventRef event, long inbox) {}
+
+    private Document haltedInstance(String process, String instance) {
+        if (!SubscriptionIds.PROCESSES.contains(process)) {
+            throw new Refused("UNKNOWN_PROCESS", "no process manager " + process);
+        }
+        Document stored = database.getCollection(instances(process)).find(byId(instance)).first();
+        if (stored == null) {
+            throw new Refused("UNKNOWN_INSTANCE", process + " has no instance " + instance);
+        }
+        if (haltOf(stored) == null) {
+            throw notHalted("instance " + instance + " of " + process);
+        }
+        return stored;
+    }
+
+    private void lift(String process, String instance, Document set, Document unset, Document pull) {
+        Document update = new Document("$set", set.append("halted", null))
+                .append("$unset", unset.append("failures", "").append("stepFailures", "").append("failingStep", ""));
+        if (pull != null) {
+            update.append("$pull", pull);
+        }
+        if (database.getCollection(instances(process)).updateOne(Filters.and(byId(instance), HALTED_INSTANCE), update).getMatchedCount() != 1) {
+            throw notHalted("instance " + instance + " of " + process);
+        }
+    }
+
+    private Repaired repaired(String process, String instance, Document halt) {
+        return new Repaired(ref(halt.get("command")), ref(halt.get("event")),
+                database.getCollection(instances(process) + "_inbox").countDocuments(Filters.eq("instance", instance)));
+    }
+
+    /** ops retry-instance: the head outbox entry or the halted event is tried again, then the inbox drains. */
+    public Repaired retryInstance(String process, String instance) {
+        Document halt = haltOf(haltedInstance(process, instance));
+        lift(process, instance, new Document(), new Document(), null);
+        return repaired(process, instance, halt);
+    }
+
+    /** ops skip-instance: drops the halted outbox entry, or passes over the halted event or firing; then the inbox drains. */
+    public Repaired skipInstance(String process, String instance, String id) {
+        Document stored = haltedInstance(process, instance);
+        Document halt = haltOf(stored);
+        EventRef command = ref(halt.get("command"));
+        EventRef event = ref(halt.get("event"));
+        if (command != null && command.id().equals(id)) {
+            lift(process, instance, new Document(), new Document(), new Document("outbox", new Document("id", id)));
+        } else if (event != null && event.id().equals(id)) {
+            database.getCollection(instances(process) + "_inbox").deleteOne(byId(instance + ":" + id));
+            Document set = new Document();
+            Document unset = new Document();
+            // A halted firing is passed over by dropping that arming; left armed it would fire and halt again.
+            String timer = String.valueOf(event.type()).startsWith("timer:") ? event.type().substring("timer:".length()) : null;
+            if (timer != null && stored.get("timers") instanceof Document timers && timers.get(timer) instanceof Document armed
+                    && id.equals(armed.get("armingId"))) {
+                timers.remove(timer);
+                set.append("nextDue", timers.values().stream().map(left -> ((Document) left).getString("due")).sorted().findFirst().orElse(null));
+                unset.append("timers." + timer, "");
+            }
+            lift(process, instance, set, unset, null);
+        } else {
+            throw new Refused("WRONG_EVENT", "instance " + instance + " of " + process + " is halted on "
+                    + (command != null ? command.id() : event == null ? "nothing it names" : event.id()) + ", not on " + id);
+        }
+        log.error("CRITICAL: instance {} of {} skips {} by ops skip-instance", instance, process, id);
+        return repaired(process, instance, halt);
     }
 }

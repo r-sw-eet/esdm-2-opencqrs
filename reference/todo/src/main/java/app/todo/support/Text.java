@@ -64,11 +64,11 @@ public final class Text {
         return out;
     }
 
-    /** The sort copy (0008 section 4, steps 1 to 5). */
     /** Sort copies kept between reads (the same names come back on every page); cleared whole when full. */
     public static final int FOLDED_LIMIT = 50_000;
-    private static final java.util.Map<String, String> FOLDED = new java.util.concurrent.ConcurrentHashMap<>();
+    static final java.util.Map<String, String> FOLDED = new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** The sort copy (0008 section 4, steps 1 to 5). */
     public static String sortCopy(String text) {
         String known = FOLDED.get(text);
         if (known != null) {
@@ -82,7 +82,7 @@ public final class Text {
         return copy;
     }
 
-    private static String foldForSort(String text) {
+    static String foldForSort(String text) {
         List<String> words = words(text);
         List<String> out = new ArrayList<>(words.size());
         for (String word : words) {

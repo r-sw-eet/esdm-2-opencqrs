@@ -41,7 +41,7 @@ public final class Parser {
 
     private boolean isKeyword(String keyword) {
         Token token = peek();
-        return token.type() == Token.Type.NAME && token.value().toLowerCase().equals(keyword);
+        return token.type() == Token.Type.NAME && token.value().equals(keyword);
     }
 
     private void eat(String value) {
@@ -213,19 +213,19 @@ public final class Parser {
     private static final List<String> FUNCTIONS = List.of("date", "duration", "contains", "count", "sum");
 
     /** Returns the function name if this token (plus maybe the next) starts a supported call. */
-    private String twoWordFunction(String lower) {
-        if (lower.equals("list")
+    private String functionName(String name) {
+        if (name.equals("list")
                 && tokens.get(index + 1).value().equals("contains")
                 && tokens.get(index + 2).value().equals("(")) {
             return "list contains";
         }
-        if ((lower.equals("starts") || lower.equals("ends"))
-                && tokens.get(index + 1).value().equalsIgnoreCase("with")
+        if ((name.equals("starts") || name.equals("ends"))
+                && tokens.get(index + 1).value().equals("with")
                 && tokens.get(index + 2).value().equals("(")) {
-            return lower + " with";
+            return name + " with";
         }
-        if (FUNCTIONS.contains(lower) && tokens.get(index + 1).value().equals("(")) {
-            return lower;
+        if (FUNCTIONS.contains(name) && tokens.get(index + 1).value().equals("(")) {
+            return name;
         }
         return null;
     }
@@ -269,30 +269,6 @@ public final class Parser {
             return expression;
         }
 
-        if (at("{")) {
-            advance();
-            java.util.LinkedHashMap<String, FeelNode> entries = new java.util.LinkedHashMap<>();
-            while (!at("}")) {
-                Token key = peek();
-                if (key.type() != Token.Type.NAME && key.type() != Token.Type.STR) {
-                    throw new FeelException("Context key is neither a name nor a string: \"" + key.value() + "\"");
-                }
-                advance();
-                String name = key.type() == Token.Type.STR ? key.value().substring(1, key.value().length() - 1) : key.value();
-                if (entries.containsKey(name)) {
-                    throw new FeelException("Context assigns \"" + name + "\" twice");
-                }
-                eat(":");
-                entries.put(name, parseOr());
-                if (!at(",")) {
-                    break;
-                }
-                advance();
-            }
-            eat("}");
-            return new FeelNode.Context(entries);
-        }
-
         if (isKeyword("not")) {
             advance();
             eat("(");
@@ -313,27 +289,26 @@ public final class Parser {
 
         if (token.type() == Token.Type.NAME) {
             String name = token.value();
-            String lower = name.toLowerCase();
 
-            if (lower.equals("true") || lower.equals("false")) {
+            if (name.equals("true") || name.equals("false")) {
                 advance();
-                return new FeelNode.Bool(lower.equals("true"));
+                return new FeelNode.Bool(name.equals("true"));
             }
 
-            if (lower.equals("null")) {
+            if (name.equals("null")) {
                 advance();
                 return new FeelNode.NullLiteral();
             }
 
-            if (lower.equals("today") || lower.equals("now")) {
+            if (name.equals("today") || name.equals("now")) {
                 advance();
                 eat("(");
                 eat(")");
-                return new FeelNode.Call(lower);
+                return new FeelNode.Call(name);
             }
 
             // FEEL spells some function names with a space, so the name is up to two tokens.
-            String function = twoWordFunction(lower);
+            String function = functionName(name);
             if (function != null) {
                 advance();
                 if (function.contains(" ")) {

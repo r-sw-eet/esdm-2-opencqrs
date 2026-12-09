@@ -1,24 +1,23 @@
 package app.todo.dev;
 
 import app.todo.support.Store;
-import app.todo.support.Subscription;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * Dev-only window onto the app for an external domain console (0004): the model catalog, the
- * authoring BPMN and the raw event stream. Not part of the domain API - never expose it in production.
+ * Dev-only window onto the app for an external domain console (1003): the model catalog, the
+ * authoring BPMN and the raw event stream. It is there only with DEV_CONSOLE=true - never set that in production.
  */
 @RestController
+@Conditional(DevConsole.class)
 public class DevController {
 
     private static final int WINDOW = 50;
@@ -39,28 +38,10 @@ public class DevController {
         return classpath("bpmn.xml");
     }
 
-    /** The newest {@value #WINDOW} events, mapped to the uniform 0004 row shape, newest first. */
+    /** The newest {@value #WINDOW} events, mapped to the uniform 1003 row shape, newest first. */
     @GetMapping(value = "/_dev/events", produces = MediaType.APPLICATION_JSON_VALUE)
     public List<Map<String, Object>> devEvents() {
-        List<Map<String, Object>> rows = new ArrayList<>();
-        for (Subscription.Event event : store.recent(WINDOW)) {
-            rows.add(row(event));
-        }
-        return rows;
-    }
-
-    private Map<String, Object> row(Subscription.Event event) {
-        String[] segments = event.subject().split("/");
-        Object payload = event.data() == null ? null : event.data().get("payload");
-        Map<String, Object> row = new LinkedHashMap<>();
-        row.put("id", event.id());
-        row.put("aggregate", segments.length > 1 ? segments[1] : "");
-        row.put("aggregate_id", segments.length > 0 ? segments[segments.length - 1] : "");
-        row.put("playhead", store.playhead(event.id()));
-        row.put("event", event.type());
-        row.put("payload", payload);
-        row.put("recorded_on", event.time() == null ? null : event.time().toString());
-        return row;
+        return store.recent(WINDOW);
     }
 
     private static String classpath(String name) {

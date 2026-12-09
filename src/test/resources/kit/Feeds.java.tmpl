@@ -1,0 +1,193 @@
+package {{pkg}}.support;
+
+import static {{pkg}}.support.Kit.*;
+
+import com.mongodb.client.MongoCollection;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.function.*;
+import org.bson.Document;
+
+/** One subscription over numbered events of the test: {@code test.row.a} with the payload {@code {n: 1}} on {@code /row/1}. */
+public final class Feeds {
+
+    public static final String A = "test.row.a";
+    public static final List<Integer> handled = new CopyOnWriteArrayList<>();
+    public static final List<Long> pauses = new CopyOnWriteArrayList<>();
+    public static final NavigableMap<Long, Integer> numbers = new ConcurrentSkipListMap<>();
+    private static Registry registry;
+
+    private Feeds() {}
+
+    /** What a handler does with event n; it may throw anything. */
+    public interface Handler {
+        void on(int n) throws Throwable;
+    }
+
+    public static class Numbered implements Subscription.Definition {
+        public String id = "rows_1";
+        public Function<Subscription.Event, Object> key = Subscription.Event::subject;
+        public Handler first = n -> {};
+
+        public Numbered() {}
+
+        public Numbered(Handler first) {
+            this.first = first;
+        }
+
+        @Override
+        public String id() {
+            return id;
+        }
+
+        @Override
+        public Subscription.Start start() {
+            return Subscription.Start.BEGINNING;
+        }
+
+        @Override
+        public Map<String, Class<?>> types() {
+            return Map.of(A, Map.class);
+        }
+
+        @Override
+        public Object key(Object event, Subscription.Event raw) {
+            return key.apply(raw);
+        }
+
+        @Override
+        public void handle(Object event, Subscription.Event raw) {
+            int n = ((Number) raw.payload().get("n")).intValue();
+            try {
+                first.on(n);
+            } catch (Throwable thrown) {
+                throw Failure.rethrow(thrown);
+            }
+            handled.add(n);
+        }
+    }
+
+    public static MongoCollection<Document> subscriptions() {
+        return store0().getCollection("subscriptions");
+    }
+
+    /** Forgets the last scene; the subscription starts after everything stored so far. */
+    public static void scene() {
+        store();
+        Subscription.decoder = (raw, type) -> raw.payload();
+        hook = null;
+        subscriptions().deleteMany(new Document());
+        Long head = store().head();
+        subscriptions().insertOne(Cursor.running().append("_id", "rows_1").append("position", head));
+        handled.clear();
+        pauses.clear();
+        numbers.clear();
+        registry = new Registry(store0(), List.of("rows_1"));
+    }
+
+    /** Stores event n, on the subject of its own number unless one is named. */
+    public static long put(int n, String... subject) {
+        long position = append("/row/" + (subject.length == 0 ? "" + n : subject[0]), A, map("n", n));
+        numbers.put(position, n);
+        return position;
+    }
+
+    public static void feed3() {
+        scene();
+        put(1);
+        put(2);
+        put(3);
+    }
+
+    public static Registry here() {
+        return registry;
+    }
+
+    /** A worker of its own: it knows only what the store keeps. */
+    public static Thread follow(Subscription.Definition definition) {
+        return follow(definition, store());
+    }
+
+    public static Thread follow(Subscription.Definition definition, Store store) {
+        registry = new Registry(store0(), List.of("rows_1"));
+        Subscription subscription = new Subscription(definition, store, registry, new Cursor(store0()));
+        Thread thread = Thread.ofPlatform().daemon().name(definition.id()).start(() -> {
+            try {
+                subscription.run();
+            } catch (InterruptedException | Failure.Stopped stopped) {
+                // the test ended it
+            }
+        });
+        closing(() -> end(thread));
+        return thread;
+    }
+
+    public static void end(Thread thread) throws InterruptedException {
+        thread.interrupt();
+        thread.join(20_000);
+    }
+
+    /** Pauses are written down and pass at once. */
+    public static void shortPauses() {
+        Failure.pause = millis -> {
+            pauses.add(millis);
+            Thread.sleep(1);
+        };
+    }
+
+    public static Document stored() {
+        return subscriptions().find(new Document("_id", "rows_1")).first();
+    }
+
+    /** The number of the event the cursor stands at, 0 before the first one. */
+    public static int at() {
+        Object position = stored().get("position");
+        return position == null || numbers.floorEntry(((Number) position).longValue()) == null ? 0
+                : numbers.floorEntry(((Number) position).longValue()).getValue();
+    }
+
+    /** The number of the event the status names; a read is named by its cursor, as a negative number. */
+    public static Object named() {
+        Document status = stored();
+        String id = status.getString("event_id");
+        if (id == null || !id.matches("\\d+")) {
+            return id;
+        }
+        Integer n = numbers.get(Long.parseLong(id));
+        return n == null ? (Object) id : "read-after".equals(status.getString("event_type")) ? -n : n;
+    }
+
+    /** State, event and attempts of the stored status. */
+    public static List<Object> status() {
+        return Arrays.asList(stored().get("state"), named(), stored().get("attempts"));
+    }
+
+    public static boolean state(String state) throws Exception {
+        return until(30_000, () -> state.equals(stored().getString("state")));
+    }
+
+    /** True once the cursor stands at event n and the subscription runs. */
+    public static boolean quiet(int n) throws Exception {
+        return until(30_000, () -> at() == n && "running".equals(stored().getString("state")));
+    }
+
+    public static void rest(long millis) throws Exception {
+        until(millis, () -> false);
+    }
+
+    public static Map<?, ?> counts() {
+        return stored().get("failures") instanceof Document counts ? counts : Map.of();
+    }
+
+    public static Map<String, Object> repair(String... arguments) {
+        Registry repairs = new Registry(store0(), List.of("rows_1"));
+        Ops.Answer answer = Ops.answered(() -> arguments[0].equals("retry") ? Ops.opsRetry(repairs, "rows_1")
+                : Ops.opsSkip(repairs, "rows_1", arguments[1]));
+        return map("code", answer.code(), "body", answer.body());
+    }
+
+    public static String idOf(int n) {
+        return String.valueOf(numbers.entrySet().stream().filter(entry -> entry.getValue() == n).findFirst().orElseThrow().getKey());
+    }
+}

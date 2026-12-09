@@ -1,0 +1,88 @@
+package {{pkg}}.support;
+
+import static {{pkg}}.support.Kit.*;
+
+import com.mongodb.client.MongoCollection;
+import java.util.*;
+import java.util.concurrent.*;
+import org.bson.Document;
+
+/** The companies of the examples directory and search: their projection and their queries on the read store of the test. */
+public final class Companies {
+
+    private static final Map<String, Object> ASKED = new ConcurrentHashMap<>();
+
+    private Companies() {}
+
+    public static MongoCollection<Document> rows() {
+        return store0().getCollection("rm_companies");
+    }
+
+    public static {{pkg}}.read.listing.companies.CompaniesProjector projector() {
+        return new {{pkg}}.read.listing.companies.CompaniesProjector(template());
+    }
+
+    private static void project(long position, String type, Map<String, Object> payload) {
+        var projector = projector();
+        projector.projectCompanies(JSON.convertValue(payload, projector.types().get("directory.company." + type)), position);
+    }
+
+    public static Map<String, Object> company(String id, Object... more) {
+        Map<String, Object> company = map("id", id, "slug", id, "name", "Firma " + id, "city", "Olda", "district", "ML", "branchCodes", List.of(),
+                "branchTitles", List.of(), "description", "", "lat", 51.0, "lng", 7.0, "listedOn", "2026-01-01");
+        for (int i = 0; i < more.length; i += 2) {
+            company.put((String) more[i], more[i + 1]);
+        }
+        company.keySet().retainAll(new HashSet<>(Arrays.stream(projector().types().get("directory.company.listed").getRecordComponents())
+                .map(java.lang.reflect.RecordComponent::getName).toList()));
+        return company;
+    }
+
+    public static void listed(long position, String id, Object... more) {
+        project(position, "listed", company(id, more));
+    }
+
+    public static void renamed(long position, String id, String name) {
+        project(position, "renamed", map("id", id, "name", name));
+    }
+
+    /** One query of the companies, as its route answers it. */
+    public static Map<String, Object> find(String request) throws Exception {
+        Object controller = ASKED.computeIfAbsent("find", none -> new {{pkg}}.read.listing.companies.CompaniesQueryController(template()));
+        var asked = (jakarta.servlet.http.HttpServletRequest) java.lang.reflect.Proxy.newProxyInstance(Companies.class.getClassLoader(),
+                new Class<?>[] {jakarta.servlet.http.HttpServletRequest.class}, (proxy, method, arguments) -> request);
+        var answer = (({{pkg}}.read.listing.companies.CompaniesQueryController) controller).findCompanies(asked);
+        return (Map<String, Object>) JSON.readValue(JSON.writeValueAsString(answer.getBody()), Object.class);
+    }
+
+    public static List<Map<String, Object>> items(Map<String, Object> answer) {
+        return (List<Map<String, Object>>) answer.get("items");
+    }
+
+    public static List<Object> ids(String request) throws Exception {
+        return items(find(request)).stream().map(row -> row.get("id")).toList();
+    }
+
+    public static Set<String> vocabulary() {
+        Set<String> words = new TreeSet<>();
+        store0().getCollection("rm_companies_vocabulary").find(new Document("_id", new Document("$type", "string"))).forEach(word -> words.add(word.getString("_id")));
+        return words;
+    }
+
+    /** Every first and second spelling that some row holds now. */
+    public static Set<String> held() {
+        Set<String> words = new TreeSet<>();
+        for (Document row : rows().find()) {
+            for (String root : List.of("_words", "_second")) {
+                if (row.get(root) instanceof Document group) {
+                    group.values().forEach(list -> ((List<?>) list).forEach(word -> {
+                        if (word != null) {
+                            words.add((String) word);
+                        }
+                    }));
+                }
+            }
+        }
+        return words;
+    }
+}

@@ -18,9 +18,20 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-/** Real stores for the tests: one docker container per store, on a loopback port free at run time, removed afterwards. */
+/** Real stores for the tests, in memory: one docker container per store, on a free loopback port, removed afterwards. */
 final class Containers {
 
+    static {
+        try {
+            // Before the first app: the DriverManager looks for drivers once, with the class loader of its first caller.
+            Class.forName("org.postgresql.Driver");
+        } catch (ClassNotFoundException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /** Every container of a run carries it, so two checkouts on one machine do not remove each other's. */
+    static final String PREFIX = System.getenv().getOrDefault("TEST_CONTAINER_PREFIX", "opencqrs-test-");
     static final String ESDB_TOKEN = "test-token-for-the-runtime-tests-only";
     static final String ESDB_IMAGE = "thenativeweb/eventsourcingdb:1.3.0";
     static final String MONGO_IMAGE = "mongo:7";
@@ -70,11 +81,11 @@ final class Containers {
     }
 
     static String esdb(String name, int port) {
-        start(name, port, 3000, ESDB_IMAGE, "--", "run", "--api-token=" + ESDB_TOKEN, "--data-directory=/var/lib/esdb",
+        start(name, port, 3000, ESDB_IMAGE, "--tmpfs", "/var/lib/esdb:uid=65532,gid=65532", "--", "run", "--api-token=" + ESDB_TOKEN, "--data-directory=/var/lib/esdb",
                 "--http-enabled", "--https-enabled=false");
         String url = "http://127.0.0.1:" + port;
         await(() -> {
-            HttpResponse<String> response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(url + "/api/v1/ping"))
+            HttpResponse<String> response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(url + "/api/v2/system/ping"))
                     .timeout(Duration.ofSeconds(2)).build(), HttpResponse.BodyHandlers.ofString());
             return response.statusCode() == 200;
         });
@@ -82,7 +93,7 @@ final class Containers {
     }
 
     static String mongo(String name, int port) {
-        start(name, port, 27017, MONGO_IMAGE);
+        start(name, port, 27017, MONGO_IMAGE, "--tmpfs", "/data/db", "--", "--setParameter", "enableTestCommands=1");
         String url = "mongodb://127.0.0.1:" + port;
         await(() -> {
             try (var client = com.mongodb.client.MongoClients.create(url + "/?serverSelectionTimeoutMS=1000")) {
@@ -95,7 +106,7 @@ final class Containers {
 
     /** A MongoDB that requires credentials (user and password {@code app}); returns its URL without them. */
     static String securedMongo(String name, int port) {
-        start(name, port, 27017, MONGO_IMAGE, "-e", "MONGO_INITDB_ROOT_USERNAME=app", "-e", "MONGO_INITDB_ROOT_PASSWORD=app", "--");
+        start(name, port, 27017, MONGO_IMAGE, "--tmpfs", "/data/db", "-e", "MONGO_INITDB_ROOT_USERNAME=app", "-e", "MONGO_INITDB_ROOT_PASSWORD=app", "--");
         String url = "mongodb://127.0.0.1:" + port;
         await(() -> {
             try (var client = com.mongodb.client.MongoClients.create("mongodb://app:app@127.0.0.1:" + port
@@ -109,8 +120,17 @@ final class Containers {
 
     /** Returns the JDBC URL of database {@code app}, user and password {@code app}. */
     static String postgres(String name, int port) {
-        start(name, port, 5432, POSTGRES_IMAGE, "-e", "POSTGRES_DB=app", "-e", "POSTGRES_USER=app", "-e",
-                "POSTGRES_PASSWORD=app", "--");
+        return postgres(name, port, "POSTGRES_HOST_AUTH_METHOD=scram-sha-256");
+    }
+
+    /** A PostgreSQL that lets every login in, whatever its password. */
+    static String trustingPostgres(String name, int port) {
+        return postgres(name, port, "POSTGRES_HOST_AUTH_METHOD=trust");
+    }
+
+    private static String postgres(String name, int port, String logins) {
+        start(name, port, 5432, POSTGRES_IMAGE, "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_DB=app", "-e", "POSTGRES_USER=app", "-e",
+                "POSTGRES_PASSWORD=app", "-e", logins, "--");
         String url = "jdbc:postgresql://127.0.0.1:" + port + "/app";
         await(() -> {
             try (var connection = java.sql.DriverManager.getConnection(url, "app", "app")) {

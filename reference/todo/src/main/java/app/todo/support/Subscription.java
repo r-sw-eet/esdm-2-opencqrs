@@ -1,11 +1,14 @@
 package app.todo.support;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -23,11 +26,65 @@ public final class Subscription {
         END
     }
 
-    /** One stored event as every store hands it out; {@code data} is the envelope {@code { payload, nimbusMeta }}. */
-    public record Event(String id, String type, String subject, Instant time, Map<String, ?> data) {
+    /**
+     * One stored event as every store hands it out; {@code data} is the envelope {@code { payload, nimbusMeta }},
+     * {@code hash} what the store chains it by (null for none) and {@code bytes} the size of its text.
+     */
+    public record Event(String id, String type, String subject, Instant time, Map<String, ?> data, String hash, long bytes) {
+
+        public Event(String id, String type, String subject, Instant time, Map<String, ?> data) {
+            this(id, type, subject, time, data, null, 0);
+        }
+
+        /** The size of a text in UTF-8, without writing it out. */
+        static long bytes(String text) {
+            long bytes = text.length();
+            for (int i = 0; i < text.length(); i++) {
+                char unit = text.charAt(i);
+                // Half of a pair stands for two of its four bytes.
+                bytes += unit < 0x80 ? 0 : unit < 0x800 || Character.isSurrogate(unit) ? 1 : 2;
+            }
+            return bytes;
+        }
 
         public long position() {
             return Long.parseLong(id);
+        }
+
+        /** The event with its payload as the schema of its type reads it. */
+        Event stated() {
+            if (data == null || !(data.get("payload") instanceof Map<?, ?>)) {
+                return this;
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> payload = (Map<String, Object>) data.get("payload");
+            Map<String, Object> read = EventSchemas.stated(type, payload);
+            if (read == payload) {
+                return this;
+            }
+            Map<String, Object> envelope = new java.util.LinkedHashMap<>(data);
+            envelope.put("payload", read);
+            return new Event(id, type, subject, time, envelope, hash, bytes);
+        }
+
+        /** The data the model declares, without its envelope. */
+        @SuppressWarnings("unchecked")
+        public Map<String, Object> payload() {
+            return data != null && data.get("payload") instanceof Map<?, ?> payload ? (Map<String, Object>) payload : Map.of();
+        }
+
+        /** The row of the 1003 event window; a store without a sequence per subject has no playhead. */
+        public Map<String, Object> row(Long playhead) {
+            int slash = subject.indexOf('/', 1);
+            Map<String, Object> row = new java.util.LinkedHashMap<>();
+            row.put("id", id);
+            row.put("aggregate", slash < 0 ? subject.substring(1) : subject.substring(1, slash));
+            row.put("aggregate_id", slash < 0 ? "" : subject.substring(slash + 1));
+            row.put("playhead", playhead);
+            row.put("event", type);
+            row.put("payload", data == null ? null : data.get("payload"));
+            row.put("recorded_on", Times.text(time));
+            return row;
         }
 
         /** The event's metadata: causation and correlation, as the family envelope keeps them. */
@@ -51,10 +108,23 @@ public final class Subscription {
         /** Wire type to the class its payload decodes to; every other type is passed over. */
         Map<String, Class<?>> types();
 
+        /** False for an event that concerns nobody: it is passed over with a warning, whatever its payload holds. */
+        default boolean takes(Event raw) {
+            return true;
+        }
+
         /** The lane key of a decoded event; null means it touches nothing and is done at once. */
         Object key(Object event, Event raw);
 
         void handle(Object event, Event raw);
+
+        /** Boot, in both roles, once the read store answers: collections and indexes. */
+        default void prepare() {}
+
+        /** What runs beside the feed in the worker, until {@link #stop}. */
+        default void begin() {}
+
+        default void stop() {}
     }
 
     /** Turns an event's payload into the class its type names. */
@@ -65,14 +135,26 @@ public final class Subscription {
     /** Lanes per subscription: events of one key share a lane, so they apply in stream order. */
     public static final int IN_FLIGHT = 16;
 
-    /** Events held in flight before the feed waits: bounds memory and what a crash hands in again. */
+    /** Events taken in behind the oldest open one before the feed waits: bounds what a crash hands in again. */
     public static final int WINDOW = 1024;
+
+    /** The feed waits too while the events from the oldest open one on have this many bytes: bounds memory. */
+    public static final long WINDOW_BYTES = 67_108_864;
+
+    /** What runs when the worker is told to stop may finish for this long. */
+    public static final long STOP_DEADLINE_MS = 8_000;
+
+    /** A cursor is saved on a stop for at most this long: a read store that does not answer must not hold up the end. */
+    private static final long LAST_SAVE_MS = 1_500;
 
     /** The cursor is saved at most this often while events pass, and once when the feed stops. */
     public static final long SAVE_EVERY_MS = 100;
 
     /** How often a halted subscription looks for its repair. */
     public static final long RELEASE_POLL_MS = 1_000;
+
+    /** An open event that holds the cursor this long without an answer is shown as retrying: the feed stands still. */
+    public static final long STANDSTILL_MS = 30_000;
 
     private static final Logger log = LoggerFactory.getLogger(Subscription.class);
 
@@ -82,10 +164,11 @@ public final class Subscription {
     private final Store store;
     private final Registry registry;
     private final Cursor cursor;
-    // A read failed and nothing was read since: the first event read clears the count against the cursor.
-    private volatile boolean readFailed;
-    // One of those failures was counted: only an event read clears it, a reopened feed does not.
-    private volatile boolean readCounted;
+    // A read failed after this cursor and none has gone through since.
+    private volatile String readFailed;
+
+    // The window of every feed this process reads.
+    private static final Map<String, Window> READING = new java.util.concurrent.ConcurrentHashMap<>();
 
     public Subscription(Definition definition, Store store, Registry registry, Cursor cursor) {
         this.definition = definition;
@@ -94,119 +177,167 @@ public final class Subscription {
         this.cursor = cursor;
     }
 
-    /** Raised inside the feed once a lane halted, to leave the read. */
-    private static final class Halt extends RuntimeException {
+    /** The feed of a process manager as the timers ask for it. */
+    public interface Feed {
+        /** The position of the newest stored event, null for none. */
+        Long newest();
+
+        /** Up to where this worker has handled the feed, null before it reads. */
+        Long reached();
+
+        boolean running();
+    }
+
+    /** The feed of a process manager in this process, as its timers ask for it. */
+    public static Feed feed(String id, Store store, Registry registry) {
+        return new Feed() {
+            @Override
+            public Long newest() {
+                return store.head();
+            }
+
+            @Override
+            public Long reached() {
+                Window window = READING.get(id);
+                return window == null ? null : window.savable();
+            }
+
+            @Override
+            public boolean running() {
+                return READING.containsKey(id) && registry.running(id);
+            }
+        };
+    }
+
+    /** Raised inside the feed once the pass is over, to leave the read. */
+    private static final class Over extends RuntimeException {
         private static final long serialVersionUID = 1L;
 
-        Halt() {
+        Over() {
             super(null, null, false, false);
         }
     }
 
-    /** Runs until the thread is interrupted. */
+    /** Runs until the thread is interrupted; what runs then may finish for {@link #STOP_DEADLINE_MS}. */
     public void run() throws InterruptedException {
+        try {
+            read();
+        } finally {
+            READING.remove(definition.id());
+        }
+    }
+
+    private void read() throws InterruptedException {
         String id = definition.id();
-        registry.register(id);
-        int readTransients = 0;
+        boolean registered = false;
+        int tries = 0;
         while (true) {
-            awaitRepair(id);
-            Long after;
-            String skip;
+            Cursor.Resume at;
             try {
-                after = cursor.load(id);
-                skip = registry.skipping(id);
-            } catch (RuntimeException unavailable) {
-                readTransients++;
-                if (Failure.readOrHalt(registry, id, readRef(null), unavailable, readTransients) < 0) {
+                if (!registered) {
+                    registry.register(id);
+                    registered = true;
+                }
+                if (registry.isHalted(id)) {
+                    READING.remove(id);
+                    Failure.pause.sleep(RELEASE_POLL_MS);
+                    registered = false;
                     continue;
                 }
-                Failure.pause.sleep(Failure.delay(readTransients));
-                continue;
-            }
-            Pass pass = new Pass(after, skip);
-            Throwable failure = pass.read();
-            if (pass.halted.get()) {
-                continue;
-            }
-            if (pass.progressed) {
-                readTransients = 0;
-            }
-            readTransients++;
-            long delay = Failure.readOrHalt(registry, id, readRef(pass.window.savable()), failure, readTransients);
-            readFailed = true;
-            readCounted |= !Failure.outage(failure);
-            if (delay >= 0) {
-                Failure.pause.sleep(delay);
-            }
-        }
-    }
-
-    private static Registry.EventRef readRef(Long position) {
-        return new Registry.EventRef(position == null ? "-1" : String.valueOf(position), Registry.READ_AFTER);
-    }
-
-    // A halt stays until ops retry or ops skip clears it; a restart does not.
-    private void awaitRepair(String id) throws InterruptedException {
-        while (true) {
-            try {
-                if (!registry.isHalted(id)) {
-                    return;
-                }
+                at = cursor.resume(id);
+                tries = 0;
             } catch (RuntimeException unavailable) {
-                // the status store is out of reach: look again
+                readFailed = "start";
+                Failure.pause.sleep(Math.max(0, Failure.readOrHalt(registry, id, null, unavailable, ++tries)));
+                continue;
             }
-            Failure.pause.sleep(RELEASE_POLL_MS);
+            new Pass(at).follow();
+            registered = false;
         }
     }
 
-    /** One read of the store after the cursor, with its lanes and window, until it fails, ends or halts. */
+    /** The feed from a cursor on until it halts or stops; a read that breaks off is opened again while the lanes work on. */
     private final class Pass {
 
         private final String id = definition.id();
         private final Window window;
+        private final java.util.Set<String> skipped;
+        // Skipped events this pass went by: the save that moves the cursor past them drops them.
+        private final java.util.concurrent.ConcurrentSkipListMap<Long, String> passed = new java.util.concurrent.ConcurrentSkipListMap<>();
+        private final Failure.Attempts attempts = new Failure.Attempts();
         private final Lanes lanes;
-        private final AtomicBoolean halted = new AtomicBoolean();
-        // The oldest event a lane halted on: entries after it wait for the repair, older ones of other lanes still run.
-        private final java.util.concurrent.atomic.AtomicLong haltedAt = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
         private final AtomicReference<Store.Feed> feed = new AtomicReference<>();
-        private String skip;
-        private boolean progressed;
+        // The newest event that was taken in: a read goes on behind it, whatever the lanes still work on.
+        private volatile Long taken;
+        private volatile Registry.Gone gone;
+        private volatile long openedAt;
+        private final AtomicBoolean through = new AtomicBoolean();
 
-        Pass(Long after, String skip) {
-            this.window = new Window(after);
+        Pass(Cursor.Resume at) {
+            this.window = new Window(at.position(), at.last(), attempts);
+            this.taken = at.position();
+            this.skipped = at.skipped();
             this.lanes = new Lanes(id);
-            this.skip = skip;
+            for (String event : skipped) {
+                if (at.position() != null && Long.parseLong(event) <= at.position()) {
+                    passed.put(Long.parseLong(event), event);
+                }
+            }
+            READING.put(id, window);
         }
 
-        // Returns what ended the read; the lanes are through and the cursor saved when it returns.
-        Throwable read() throws InterruptedException {
+        void follow() throws InterruptedException {
             Thread saver = Thread.ofVirtual().name(id + "-cursor").start(this::saveLoop);
             // The feed is read on its own thread: a halt on a lane must end the pass even while no event comes.
             java.util.concurrent.CompletableFuture<Throwable> ended = new java.util.concurrent.CompletableFuture<>();
             Thread reader = Thread.ofVirtual().name(id + "-feed").start(() -> ended.complete(readFeed()));
-            Throwable failure;
             try {
-                failure = awaitEnd(ended);
-            } catch (InterruptedException e) {
-                haltAt(Long.MIN_VALUE);
-                closeFeed();
-                reader.interrupt();
-                lanes.stop();
+                Throwable failure = awaitEnd(ended);
+                end();
+                while (!lanes.ended(SAVE_EVERY_MS)) {
+                    showStandstill();
+                }
                 saver.interrupt();
+                saver.join();
                 saveNow();
-                throw e;
+                if (gone != null) {
+                    throw gone;
+                }
+                if (failure != null) {
+                    throw Failure.rethrow(failure);
+                }
+            } catch (InterruptedException stop) {
+                end();
+                lanes.ended(STOP_DEADLINE_MS);
+                lanes.interrupt();
+                reader.interrupt();
+                saver.interrupt();
+                Thread last = Thread.ofVirtual().name(id + "-last-save").start(this::saveNow);
+                last.join(LAST_SAVE_MS);
+                throw stop;
             }
-            if (halted.get()) {
-                closeFeed();
-                window.awaitBefore(haltedAt);
-            } else {
-                window.awaitDrained(halted);
+        }
+
+        /** Nothing is read, started or tried again from here on; what runs goes on. */
+        private void end() {
+            attempts.end();
+            lanes.end();
+            window.wake();
+            Store.Feed open = feed.get();
+            if (open != null) {
+                open.close();
             }
-            lanes.stop();
-            saver.interrupt();
-            saver.join();
-            saveNow();
-            return failure;
+        }
+
+        private record Started(Registry.EventRef event, java.time.Instant at) {}
+
+        // The events a handler works on now, whichever lane: any of them may be the one without an answer.
+        private final Map<Long, Started> started = new java.util.concurrent.ConcurrentHashMap<>();
+
+        private void showStandstill() {
+            java.time.Instant limit = Times.clock.instant().minusMillis(STANDSTILL_MS);
+            started.values().stream().filter(work -> !work.at().isAfter(limit))
+                    .forEach(work -> registry.standstill(id, work.event(), "no progress for " + STANDSTILL_MS / 1_000 + " s", work.at()));
         }
 
         private Throwable awaitEnd(java.util.concurrent.CompletableFuture<Throwable> ended) throws InterruptedException {
@@ -214,9 +345,13 @@ public final class Subscription {
                 try {
                     return ended.get(SAVE_EVERY_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
                 } catch (java.util.concurrent.TimeoutException stillReading) {
-                    if (halted.get()) {
+                    if (attempts.over()) {
                         return null;
                     }
+                    if (openedAt != 0 && System.nanoTime() - openedAt >= TimeUnit.MILLISECONDS.toNanos(Store.PROVEN_AFTER_MS)) {
+                        wentThrough();
+                    }
+                    showStandstill();
                 } catch (java.util.concurrent.ExecutionException impossible) {
                     return impossible.getCause();
                 }
@@ -224,156 +359,166 @@ public final class Subscription {
         }
 
         private Throwable readFeed() {
+            int tries = 0;
             try {
-                Store.Feed opened = store.observe(window.savable());
-                feed.set(opened);
-                if (readFailed && !readCounted) {
-                    // The store answered again: an outage alone leaves nothing to show on a quiet feed.
-                    registry.passed(id, readRef(window.savable()));
-                    readFailed = false;
-                }
-                if (halted.get()) {
-                    opened.close();
-                }
-                try {
-                    Subscription.Event raw;
-                    while ((raw = opened.next()) != null) {
-                        step(raw);
+                while (!attempts.over()) {
+                    Throwable failure = readOnce();
+                    if (attempts.over()) {
+                        return null;
                     }
-                    return halted.get() ? null : new Store.Closed("the store ended the stream");
-                } finally {
-                    opened.close();
+                    tries = through.get() ? 1 : tries + 1;
+                    readFailed = taken == null ? "start" : String.valueOf(taken);
+                    long delay = Failure.readOrHalt(registry, id, taken, failure, tries);
+                    if (delay < 0) {
+                        return null;
+                    }
+                    attempts.pause(delay);
                 }
-            } catch (Halt | Failure.Stopped stopped) {
-                return stopped;
-            } catch (InterruptedException e) {
-                return e;
+                return null;
+            } catch (Registry.Gone lost) {
+                gone = lost;
+                return null;
             } catch (Throwable e) {
-                // an Error too: a feed thread that died would leave the pass waiting for an end that never comes
-                return halted.get() ? null : e;
+                return attempts.over() ? null : e;
             }
         }
 
-        private void closeFeed() {
-            Store.Feed open = feed.get();
-            if (open != null) {
-                open.close();
+        // Returns what ended the read.
+        private Throwable readOnce() {
+            openedAt = 0;
+            through.set(false);
+            try {
+                Cursor.compare(id, new Cursor.Resume(taken, window.prefix().last(), skipped), store);
+                try (Store.Feed opened = store.observe(taken)) {
+                    feed.set(opened);
+                    openedAt = System.nanoTime();
+                    if (Store.PROVEN_AFTER_MS == 0) {
+                        wentThrough();
+                    }
+                    Subscription.Event raw;
+                    while (!attempts.over() && (raw = opened.next()) != null) {
+                        step(raw);
+                        taken = taken == null ? raw.position() : Math.max(taken, raw.position());
+                    }
+                }
+                return new Store.Closed("the store ended the stream");
+            } catch (Registry.Gone lost) {
+                throw lost;
+            } catch (Throwable e) {
+                // an Error too: a feed thread that died would leave the pass waiting for an end that never comes
+                return e;
+            }
+        }
+
+        // The store has answered whole, not only opened: a read that failed before is over, and so is what a stopped worker left.
+        private void wentThrough() {
+            if (through.getAndSet(true)) {
+                return;
+            }
+            registry.connected(id);
+            String failed = readFailed;
+            if (failed != null) {
+                registry.passed(id, new Registry.EventRef(failed, Registry.READ_AFTER));
+                readFailed = null;
             }
         }
 
         private void step(Subscription.Event raw) throws InterruptedException {
-            if (halted.get()) {
-                throw new Halt();
-            }
+            window.awaitRoom();
             long position = raw.position();
-            Long after = window.after();
-            if (after != null && position <= after) {
+            if (taken != null && position <= taken) {
                 return;
             }
-            progressed = true;
-            if (readFailed) {
-                registry.passed(id, readRef(after));
-                readFailed = false;
-                readCounted = false;
-            }
-            if (raw.id().equals(skip)) {
-                log.error("subscription {} passes over event {} ({}) as ops skip told it to", id, raw.id(), raw.type());
-                window.pass(position);
-                registry.skipped(id, raw.id());
-                skip = null;
-                return;
-            }
+            wentThrough();
+            Cursor.Last last = raw.hash() == null ? null : new Cursor.Last(raw.id(), raw.hash());
             Class<?> type = definition.types().get(raw.type());
             if (type == null) {
                 // Not a type any of its handlers takes: passed over, never a failure.
-                window.pass(position);
+                window.pass(position, last, 0);
+                return;
+            }
+            if (skipped.contains(raw.id())) {
+                log.warn("subscription {} passes over event {} ({}), which an operator skipped", id, raw.id(), raw.type());
+                passed.put(position, raw.id());
+                window.pass(position, last, raw.bytes());
                 return;
             }
             Registry.EventRef ref = new Registry.EventRef(raw.id(), raw.type());
-            Failure.Result<Object[]> prepared = Failure.valueOrHalt(registry, id, ref, () -> {
-                Object event = decoder.decode(raw, type);
-                return new Object[] {event, definition.key(event, raw)};
+            Failure.Outcome<Work> prepared = Failure.valueOrHalt(registry, id, ref, attempts, () -> {
+                Subscription.Event stated = raw.stated();
+                if (!definition.takes(stated)) {
+                    log.warn("subscription {} passes over event {} ({}): it belongs to no instance", id, raw.id(), raw.type());
+                    return new Work(stated, null, null);
+                }
+                Object event = decoder.decode(stated, type);
+                return new Work(stated, event, definition.key(event, stated));
             });
-            if (prepared.outcome() == Failure.Outcome.HALTED) {
-                haltAt(position);
-                throw new Halt();
+            if (prepared.end() == Failure.End.HALTED) {
+                end();
+                throw new Over();
             }
-            Object event = prepared.value()[0];
-            Object key = prepared.value()[1];
-            if (key == null) {
-                Failure.done(registry, id, ref);
-                window.pass(position);
+            Work work = prepared.value();
+            if (work == null || work.key() == null) {
+                if (prepared.troubled() || registry.isTroubled(id, ref)) {
+                    registry.passed(id, ref);
+                }
+                window.pass(position, last, raw.bytes());
                 return;
             }
-            window.admit(position, halted);
-            lanes.queue(key, () -> {
-                // Entries after a halted event wait for the repair: the cursor stays before them.
-                if (behindHalt(position)) {
-                    return;
+            window.admit(position, last, raw.bytes());
+            lanes.queue(String.valueOf(work.key()), () -> {
+                Failure.End end = handled(ref, work, prepared.troubled());
+                if (end == Failure.End.HALTED) {
+                    end();
+                } else if (end != null) {
+                    window.done(position);
                 }
-                Failure.Outcome outcome = handled(ref, event, raw);
-                if (outcome == null) {
-                    return;
-                }
-                if (outcome == Failure.Outcome.HALTED) {
-                    haltAt(position);
-                    closeFeed();
-                    return;
-                }
-                window.done(position);
             });
         }
 
-        private void haltAt(long position) {
-            haltedAt.accumulateAndGet(position, Math::min);
-            halted.set(true);
-            window.wake();
-        }
-
-        private boolean behindHalt(long position) {
-            return position > haltedAt.get();
-        }
+        private record Work(Subscription.Event raw, Object event, Object key) {}
 
         /**
-         * Null only when the pass is stopping (shutdown, or a halt before this event). Anything else that escapes the
-         * rule, a stray interrupt or a failed status write, is transient: the event is tried again, never dropped.
+         * How the event ended, null when the pass is over before it did. Anything else that escapes the rule is
+         * transient: the event is tried again, never dropped.
          */
-        private Failure.Outcome handled(Registry.EventRef ref, Object event, Subscription.Event raw) {
+        private Failure.End handled(Registry.EventRef ref, Work work, boolean troubled) {
             for (int attempt = 1; ; attempt++) {
                 Throwable escaped;
                 try {
-                    return Failure.handleOrHalt(registry, id, ref, () -> {
-                        if (behindHalt(raw.position())) {
-                            throw new Failure.Stopped("subscription " + id + " halted");
+                    return Failure.handleOrHalt(registry, id, ref, attempts, troubled || attempt > 1, () -> {
+                        started.put(work.raw().position(), new Started(ref, Times.clock.instant()));
+                        try {
+                            definition.handle(work.event(), work.raw());
+                        } catch (Throwable failure) {
+                            // A handler that swallows the stop fails for another reason: that is not its failure.
+                            throw lanes.interrupted() ? new Failure.Stopped("subscription " + id + " stops") : Failure.rethrow(failure);
+                        } finally {
+                            started.remove(work.raw().position());
                         }
-                        definition.handle(event, raw);
-                    });
+                    }) ? Failure.End.DONE : Failure.End.HALTED;
+                } catch (Registry.Gone lost) {
+                    gone = lost;
+                    end();
+                    return null;
                 } catch (Throwable failure) {
                     escaped = failure;
                 }
-                if (stopping(raw)) {
+                if (attempts.over()) {
                     return null;
                 }
                 boolean interrupted = Thread.interrupted() || Failure.interrupted(escaped);
-                log.warn("subscription {} retries event {} (transient, {}): {}", id, raw.id(),
+                log.warn("subscription {} retries event {} (transient, {}): {}", id, ref.id(),
                         interrupted ? "interrupted while not stopping" : "not recorded", Failure.describe(escaped));
+                registry.retrying(id, ref, Failure.describe(escaped), registry.failuresOf(id, ref));
                 try {
-                    registry.retrying(id, ref, Failure.describe(escaped));
-                } catch (Throwable unavailable) {
-                    // the status store is out of reach too: the next attempt shows it
-                }
-                try {
-                    Failure.pause.sleep(Failure.delay(attempt));
+                    attempts.pause(Failure.delay(attempt));
                 } catch (InterruptedException stray) {
-                    if (stopping(raw)) {
-                        return null;
-                    }
+                    Thread.interrupted();
+                } catch (Failure.Stopped over) {
+                    return null;
                 }
             }
-        }
-
-        private boolean stopping(Subscription.Event raw) {
-            return lanes.stopping() || behindHalt(raw.position());
         }
 
         private void saveLoop() {
@@ -392,170 +537,242 @@ public final class Subscription {
         }
 
         private Long saved;
+        private final ReentrantLock saving = new ReentrantLock();
 
-        private synchronized void saveNow() {
-            Long target = window.savable();
-            if (target == null || target.equals(saved)) {
-                return;
-            }
+        private void saveNow() {
+            saving.lock();
             try {
-                cursor.save(id, target);
-                saved = target;
+                Window.Prefix target = window.prefix();
+                if (target.position() == null || target.position().equals(saved) || target.position().equals(window.after())) {
+                    return;
+                }
+                Map<Long, String> behind = new TreeMap<>(passed.headMap(target.position(), true));
+                cursor.save(id, target.position(), target.last(), behind.values());
+                passed.keySet().removeAll(behind.keySet());
+                saved = target.position();
             } catch (RuntimeException unavailable) {
-                log.warn("subscription {} could not save its cursor at {}; it tries again: {}", id, target,
+                log.warn("subscription {} could not save its cursor at {}; it tries again: {}", id, window.savable(),
                         Failure.describe(unavailable));
+            } finally {
+                saving.unlock();
             }
         }
     }
 
-    /** The events in flight in stream order; the savable position is the end of their done, gap-free prefix. */
+    /**
+     * The events in stream order from the oldest open one on; the savable position is the end of the done, gap-free
+     * prefix before them. A lock and not a monitor, as everywhere in this runtime: a virtual thread waiting in a
+     * monitor keeps its carrier.
+     */
     static final class Window {
 
-        private final TreeMap<Long, Boolean> open = new TreeMap<>();
-        private final Long after;
-        private Long savable;
+        /** The newest position with everything before it done, and the newest of those events that has a hash. */
+        record Prefix(Long position, Cursor.Last last) {}
 
-        Window(Long after) {
+        private record Entry(Cursor.Last last, long bytes, boolean open) {}
+
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition moved = lock.newCondition();
+        private final TreeMap<Long, Entry> entries = new TreeMap<>();
+        private final Failure.Attempts attempts;
+        private final Long after;
+        private long bytes;
+        private volatile Prefix prefix;
+
+        Window(Long after, Cursor.Last last, Failure.Attempts attempts) {
             this.after = after;
-            this.savable = after;
+            this.prefix = new Prefix(after, last);
+            this.attempts = attempts;
         }
 
         Long after() {
             return after;
         }
 
-        /** Takes the event in; waits while the window is full. */
-        synchronized void admit(long position, AtomicBoolean halted) throws InterruptedException {
-            while (open.size() >= WINDOW && !halted.get()) {
-                wait();
+        /** Waits while the window is full; the oldest open event is not behind itself. */
+        void awaitRoom() throws InterruptedException {
+            lock.lock();
+            try {
+                while (!attempts.over() && (entries.size() > WINDOW || bytes >= WINDOW_BYTES)) {
+                    moved.await();
+                }
+                if (attempts.over()) {
+                    throw new Over();
+                }
+            } finally {
+                lock.unlock();
             }
-            if (halted.get()) {
-                throw new Halt();
-            }
-            open.put(position, false);
         }
 
-        /** The event is done; returns the new savable position when the prefix grew. */
-        synchronized Long done(long position) {
-            open.put(position, true);
-            Long moved = null;
-            while (!open.isEmpty() && open.firstEntry().getValue()) {
-                moved = open.pollFirstEntry().getKey();
+        void admit(long position, Cursor.Last last, long size) {
+            lock.lock();
+            try {
+                entries.put(position, new Entry(last, size, true));
+                bytes += size;
+            } finally {
+                lock.unlock();
             }
-            if (moved != null) {
-                savable = moved;
-                notifyAll();
+        }
+
+        void done(long position) {
+            lock.lock();
+            try {
+                Entry entry = entries.get(position);
+                entries.put(position, new Entry(entry.last(), entry.bytes(), false));
+                settle();
+            } finally {
+                lock.unlock();
             }
-            return moved;
         }
 
         /** An event with no lane is done as soon as it is taken. */
-        synchronized void pass(long position) {
-            done(position);
-        }
-
-        synchronized Long savable() {
-            return savable;
-        }
-
-        synchronized void wake() {
-            notifyAll();
-        }
-
-        /** Waits until every event before the oldest halt is done; a later halt further back moves the limit. */
-        synchronized void awaitBefore(java.util.concurrent.atomic.AtomicLong limit) throws InterruptedException {
-            while (open.headMap(limit.get()).containsValue(false)) {
-                wait(SAVE_EVERY_MS);
+        void pass(long position, Cursor.Last last, long size) {
+            lock.lock();
+            try {
+                entries.put(position, new Entry(last, size, false));
+                bytes += size;
+                settle();
+            } finally {
+                lock.unlock();
             }
         }
 
-        synchronized void awaitDrained(AtomicBoolean halted) throws InterruptedException {
-            while (!open.isEmpty() && !halted.get()) {
-                wait(SAVE_EVERY_MS);
+        private void settle() {
+            boolean grew = false;
+            while (!entries.isEmpty() && !entries.firstEntry().getValue().open()) {
+                Map.Entry<Long, Entry> first = entries.pollFirstEntry();
+                bytes -= first.getValue().bytes();
+                prefix = new Prefix(first.getKey(), first.getValue().last() == null ? prefix.last() : first.getValue().last());
+                grew = true;
+            }
+            if (grew) {
+                moved.signalAll();
+            }
+        }
+
+        Prefix prefix() {
+            return prefix;
+        }
+
+        Long savable() {
+            return prefix.position();
+        }
+
+        void wake() {
+            lock.lock();
+            try {
+                moved.signalAll();
+            } finally {
+                lock.unlock();
             }
         }
     }
 
-    /** {@value #IN_FLIGHT} lanes, each a virtual thread that runs its tasks in the order they were queued. */
+    /** The tasks of one key run in order, those of other keys side by side, {@value #IN_FLIGHT} keys at once. */
     static final class Lanes {
 
         private final String id;
-        private final Lane[] lanes = new Lane[IN_FLIGHT];
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition freed = lock.newCondition();
+        // The keys at work, each with the tasks behind the one that runs.
+        private final Map<String, java.util.ArrayDeque<Runnable>> queues = new java.util.HashMap<>();
+        private final java.util.Set<Thread> threads = new java.util.HashSet<>();
+        private boolean over;
+        private volatile boolean interrupted;
 
         Lanes(String id) {
             this.id = id;
         }
 
-        private volatile boolean stopping;
-
-        /** The pass is ending: a lane's interrupt from here on is the stop, not a stray one. */
-        boolean stopping() {
-            return stopping;
+        /** The time of the stop is over: what a lane throws from here on is the interrupt, not a failure. */
+        boolean interrupted() {
+            return interrupted;
         }
 
-        void queue(Object key, Runnable task) {
-            int index = Math.floorMod(String.valueOf(key).hashCode(), IN_FLIGHT);
-            Lane lane;
-            synchronized (lanes) {
-                if (lanes[index] == null) {
-                    lanes[index] = new Lane(id + "-lane-" + index);
+        /** Waits while {@value #IN_FLIGHT} other keys are at work. */
+        void queue(String key, Runnable task) throws InterruptedException {
+            lock.lock();
+            try {
+                while (!over && !queues.containsKey(key) && queues.size() >= IN_FLIGHT) {
+                    freed.await();
                 }
-                lane = lanes[index];
-            }
-            lane.queue.add(task);
-        }
-
-        /** Drops what is queued and ends every lane once its current task returns. */
-        void stop() throws InterruptedException {
-            stopping = true;
-            Lane[] all;
-            synchronized (lanes) {
-                all = lanes.clone();
-            }
-            for (Lane lane : all) {
-                if (lane != null) {
-                    lane.queue.clear();
-                    // A driver may swallow the interrupt mid-task; the sentinel still ends the lane.
-                    lane.queue.add(END);
-                    lane.thread.interrupt();
+                if (over) {
+                    return;
                 }
-            }
-            for (Lane lane : all) {
-                if (lane != null) {
-                    lane.thread.join();
+                java.util.ArrayDeque<Runnable> queued = queues.get(key);
+                if (queued != null) {
+                    queued.add(task);
+                    return;
                 }
+                java.util.ArrayDeque<Runnable> queue = new java.util.ArrayDeque<>(List.of(task));
+                queues.put(key, queue);
+                Thread lane = Thread.ofVirtual().name(id + "-lane-" + key).unstarted(() -> drain(key, queue));
+                threads.add(lane);
+                lane.start();
+            } finally {
+                lock.unlock();
             }
         }
 
-        private static final Runnable END = () -> {};
-
-        private static final class Lane {
-
-            final LinkedBlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
-            final Thread thread;
-
-            // Only the END sentinel ends a lane: an interrupt or a task that throws must not leave its queue unserved.
-            Lane(String name) {
-                thread = Thread.ofVirtual().name(name).start(() -> {
-                    while (true) {
-                        Runnable task;
-                        try {
-                            task = queue.take();
-                        } catch (InterruptedException interrupted) {
-                            continue;
-                        }
-                        if (task == END) {
-                            return;
-                        }
-                        try {
-                            task.run();
-                        } catch (Throwable escaped) {
-                            log.error("CRITICAL: lane {} task failed outside the failure rule: {}", name, Failure.describe(escaped),
-                                    Failure.loggable(escaped));
-                        }
+        private void drain(String key, java.util.ArrayDeque<Runnable> queue) {
+            while (true) {
+                Runnable task;
+                lock.lock();
+                try {
+                    task = over ? null : queue.poll();
+                    if (task == null) {
+                        queues.remove(key);
+                        threads.remove(Thread.currentThread());
+                        freed.signalAll();
+                        return;
                     }
-                });
+                } finally {
+                    lock.unlock();
+                }
+                try {
+                    task.run();
+                } catch (Throwable escaped) {
+                    log.error("CRITICAL: lane {} of {} failed outside the failure rule: {}", key, id, Failure.describe(escaped),
+                            Failure.loggable(escaped));
+                }
             }
+        }
+
+        /** Drops what is queued; every lane ends once its current task returns. */
+        void end() {
+            lock.lock();
+            try {
+                over = true;
+                freed.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /** True once every lane has ended, after at most {@code millis}. */
+        boolean ended(long millis) throws InterruptedException {
+            long left = TimeUnit.MILLISECONDS.toNanos(millis);
+            lock.lock();
+            try {
+                while (!threads.isEmpty() && left > 0) {
+                    left = freed.awaitNanos(left);
+                }
+                return threads.isEmpty();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /** Ends what is still running, and gives it a moment to leave. */
+        void interrupt() throws InterruptedException {
+            lock.lock();
+            try {
+                interrupted = true;
+                threads.forEach(Thread::interrupt);
+            } finally {
+                lock.unlock();
+            }
+            ended(SAVE_EVERY_MS);
         }
     }
 }

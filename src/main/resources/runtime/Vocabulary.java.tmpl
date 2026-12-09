@@ -17,7 +17,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.bson.Document;
 import org.bson.conversions.Bson;
-import org.bson.types.ObjectId;
 
 /**
  * The words the rows of a search index hold now (proposal 0009), one document per word in
@@ -32,6 +31,8 @@ public final class Vocabulary {
     private static final int VERSION_ID = 0;
     private static final Bson WORD_DOCS = Filters.type("_id", "string");
     private static final String LEAVING = "leaving";
+    private static final String UNANNOUNCED = "unannounced";
+    private static final int ROWS_BATCH = 10_000;
     private static final int ADD_BATCH = 1000;
     private static final int DROP_BATCH = 16;
 
@@ -63,9 +64,10 @@ public final class Vocabulary {
         this.state = STATES.computeIfAbsent(name, n -> new State());
     }
 
-    /** The vocabulary of a search index whose rows live in {@code rows}, kept in {@code <rows>_vocabulary}. */
-    public static Vocabulary of(org.springframework.data.mongodb.core.MongoTemplate mongo, String rows, QueryEngine.Search search) {
-        return new Vocabulary(mongo.getCollection(rows), mongo.getCollection(rows + SUFFIX), QueryEngine.wordPaths(search));
+    /** The vocabulary of a search index, kept in {@code <collection>_vocabulary}. */
+    public static Vocabulary of(com.mongodb.client.MongoDatabase database, ReadModel model) {
+        return new Vocabulary(database.getCollection(model.collection()), database.getCollection(model.collection() + SUFFIX),
+                QueryEngine.wordPaths(model.search()));
     }
 
     /**
@@ -107,14 +109,7 @@ public final class Vocabulary {
 
     /** Makes the vocabulary equal to the words the rows hold; run at start, before the projections write. */
     public void reconcile() {
-        Set<String> held = new LinkedHashSet<>();
-        for (String path : paths) {
-            for (org.bson.BsonValue value : rows.distinct(path, org.bson.BsonValue.class)) {
-                if (value.isString()) {
-                    held.add(value.asString().getValue());
-                }
-            }
-        }
+        Set<String> held = held();
         List<String> known = known();
         Set<String> kept = new LinkedHashSet<>(known);
         List<String> missing = held.stream().filter(word -> !kept.contains(word)).toList();
@@ -125,8 +120,32 @@ public final class Vocabulary {
         for (int i = 0; i < stale.size(); i += DROP_BATCH) {
             dropWords(stale.subList(i, Math.min(stale.size(), i + DROP_BATCH)));
         }
-        state.changed.set(true);
+        Document version = words.find(Filters.eq("_id", VERSION_ID)).first();
+        if (version != null && Boolean.TRUE.equals(version.get(UNANNOUNCED))) {
+            state.changed.set(true);
+        }
         announce();
+    }
+
+    // Through a cursor and in steps: all words as one answer may exceed 16 MB, and one read over all rows its time.
+    private Set<String> held() {
+        Set<String> held = new LinkedHashSet<>();
+        List<Document> lists = paths.stream().map(path -> new Document("$ifNull", List.of("$" + path, List.of()))).toList();
+        for (Document after = new Document(); ; ) {
+            Document last = rows.find(after).projection(new Document("_id", 1)).sort(new Document("_id", 1)).skip(ROWS_BATCH - 1).first();
+            Document step = last == null ? after : new Document("$and", List.of(after, new Document("_id", new Document("$lte", last.get("_id")))));
+            for (Document word : rows.aggregate(List.of(new Document("$match", step),
+                    new Document("$project", new Document("word", new Document("$concatArrays", lists))),
+                    new Document("$unwind", "$word"), new Document("$group", new Document("_id", "$word")))).allowDiskUse(true)) {
+                if (word.get("_id") instanceof String text) {
+                    held.add(text);
+                }
+            }
+            if (last == null) {
+                return held;
+            }
+            after = new Document("_id", new Document("$gt", last.get("_id")));
+        }
     }
 
     /** The words of the index; the version is read before the words, so a later change moves it again. */
@@ -152,11 +171,7 @@ public final class Vocabulary {
 
     /** The stored words of the row under {@code key}; empty without a row. */
     private Set<String> storedWords(Object key) {
-        List<Object> ids = new ArrayList<>(List.of(key));
-        if (key instanceof String text && ObjectId.isValid(text)) {
-            ids.add(new ObjectId(text));
-        }
-        Document row = rows.find(Filters.in("_id", ids))
+        Document row = rows.find(Filters.eq("_id", key))
                 .projection(Projections.include(QueryEngine.WORDS, QueryEngine.SECOND)).first();
         Set<String> out = new LinkedHashSet<>();
         if (row == null) {
@@ -182,7 +197,7 @@ public final class Vocabulary {
             return;
         }
         try {
-            words.updateOne(Filters.eq("_id", VERSION_ID), Updates.inc("version", 1L), new UpdateOptions().upsert(true));
+            words.updateOne(Filters.eq("_id", VERSION_ID), Updates.combine(Updates.inc("version", 1L), Updates.unset(UNANNOUNCED)), new UpdateOptions().upsert(true));
         } catch (RuntimeException failed) {
             state.changed.set(true);
             throw failed;
@@ -199,9 +214,12 @@ public final class Vocabulary {
         for (String word : added) {
             writes.add(new UpdateOneModel<>(Filters.eq("_id", word), Updates.unset(LEAVING), new UpdateOptions().upsert(true)));
         }
+        // A worker that dies before it announces leaves this mark for the next boot.
+        writes.add(new UpdateOneModel<>(Filters.eq("_id", VERSION_ID), Updates.set(UNANNOUNCED, true), new UpdateOptions().upsert(true)));
         boolean none = false;
         try {
-            none = words.bulkWrite(writes, new BulkWriteOptions().ordered(false)).getUpserts().isEmpty();
+            none = words.bulkWrite(writes, new BulkWriteOptions().ordered(false)).getUpserts().stream()
+                    .noneMatch(upsert -> upsert.getId().isString());
         } finally {
             // An answer that never came may have added words all the same.
             if (!none) {

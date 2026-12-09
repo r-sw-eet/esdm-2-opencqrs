@@ -1,9 +1,14 @@
 package app.todo.config;
 
+import app.todo.support.ApiError;
+import app.todo.support.Failure;
+import app.todo.support.Heartbeat;
 import app.todo.support.Registry;
 import app.todo.support.Store;
+import app.todo.support.Telemetry;
+import app.todo.support.Times;
 import app.todo.support.Worker;
-import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -13,6 +18,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -25,6 +31,7 @@ public class HealthController {
     // A store that takes the connection but never answers must not hold a health route past its caller's deadline.
     public static final long HEALTH_READ_DEADLINE_MS = 2_000;
     private static final ExecutorService READS = Executors.newVirtualThreadPerTaskExecutor();
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(HealthController.class);
 
     private final MongoTemplate mongo;
     private final Store store;
@@ -36,8 +43,6 @@ public class HealthController {
         this.registry = registry;
     }
 
-    private record Feeds(List<Registry.Status> halted, List<Registry.Degraded> degraded) {}
-
     @GetMapping("/health")
     public Map<String, Object> health() {
         Future<?> readStoreAnswer = READS.submit(() -> {
@@ -45,44 +50,40 @@ public class HealthController {
             return true;
         });
         Future<?> eventStoreAnswer = READS.submit(store::probe);
-        Future<Feeds> feedsAnswer = READS.submit(() -> new Feeds(registry.halted(), registry.degraded()));
-        Future<List<Registry.HaltedProcess>> processesAnswer = READS.submit(registry::haltedProcesses);
+        Future<Registry.Report> states = READS.submit(() -> registry.report(Registry.HALTED_LIST_CAP));
+        Future<List<Registry.Degraded>> beats = READS.submit(() -> Stream.ofNullable(Heartbeat.silent(mongo.getDb())).toList());
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HEALTH_READ_DEADLINE_MS);
         String readStore = answers(readStoreAnswer, deadline);
         String eventStore = answers(eventStoreAnswer, deadline);
-        Feeds feeds = within(feedsAnswer, deadline);
-        List<Registry.HaltedProcess> processes = within(processesAnswer, deadline);
+        Registry.Report report = within(states, deadline);
+        List<Registry.Degraded> worker = within(beats, deadline);
+        List<Registry.Degraded> degraded = new ArrayList<>(worker == null ? List.of() : worker);
+        degraded.addAll(report == null ? List.of() : report.degraded());
 
         Map<String, Object> status = new LinkedHashMap<>();
         status.put("httpApi", "OK");
         status.put("eventStore", eventStore);
         status.put("readStore", readStore);
-        status.put("eventSourcingDB", eventStore);
-        status.put("mongoDb", readStore);
-        status.put("subscriptions", feeds == null ? "ERROR"
-                : !feeds.halted().isEmpty() ? "HALTED" : !feeds.degraded().isEmpty() ? "DEGRADED" : "OK");
-        // A halted process manager instance is not a halted feed: it gets a field of its own.
-        status.put("processes", processes == null ? "ERROR" : processes.isEmpty() ? "OK" : "HALTED");
+        status.put("subscriptions", report == null ? "ERROR" : report.feeds());
+        status.put("processes", report == null ? "ERROR" : report.processes());
+        status.put("worker", worker == null ? "ERROR" : worker.isEmpty() ? "OK" : "DEGRADED");
 
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("timestamp", Instant.now().toString());
+        body.put("timestamp", Times.now());
+        body.put("correlationId", Telemetry.correlationId());
         body.put("status", status);
-        body.put("haltedSubscriptions", feeds == null ? List.of() : feeds.halted());
-        body.put("haltedProcesses", processes == null ? List.of() : processes);
-        body.put("degraded", feeds == null ? List.of() : feeds.degraded());
+        body.put("haltedSubscriptions", report == null ? List.of() : report.haltedSubscriptions());
+        body.put("haltedProcesses", report == null ? List.of() : report.haltedProcesses());
+        body.put("degraded", degraded);
         return body;
     }
 
     @GetMapping("/health/subscriptions")
-    public ResponseEntity<Map<String, Object>> healthSubscriptions() {
+    public ResponseEntity<Object> healthSubscriptions() {
         Future<List<Registry.Status>> answer = READS.submit(registry::statuses);
         List<Registry.Status> statuses = within(answer, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HEALTH_READ_DEADLINE_MS));
         if (statuses == null) {
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("error", "SERVICE_UNAVAILABLE");
-            body.put("message", "the read store gave no subscription states within " + HEALTH_READ_DEADLINE_MS + " ms");
-            body.put("details", Map.of("errorCode", "STORE_UNAVAILABLE"));
-            return ResponseEntity.status(503).body(body);
+            return ResponseEntity.status(503).body(ApiError.UNAVAILABLE);
         }
         return ResponseEntity.ok(Map.of("subscriptions", statuses));
     }
@@ -98,6 +99,8 @@ public class HealthController {
             return read.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
         } catch (TimeoutException | ExecutionException e) {
             read.cancel(true);
+            log.warn("a store gave no answer to a health route: {}", e instanceof TimeoutException ? "none within "
+                    + HEALTH_READ_DEADLINE_MS + " ms" : Failure.describe(e.getCause()));
             return null;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

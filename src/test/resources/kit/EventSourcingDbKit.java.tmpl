@@ -1,0 +1,10 @@
+    static void driver() {}
+
+    public static com.opencqrs.esdb.client.EsdbClient client() {
+        return bean(com.opencqrs.esdb.client.EsdbClient.class);
+    }
+
+    /** A store of its own at an address, as the app builds it. */
+    public static Store storeAt(String url, String secret) {
+        return new Store(java.net.URI.create(url), secret, JSON);
+    }
