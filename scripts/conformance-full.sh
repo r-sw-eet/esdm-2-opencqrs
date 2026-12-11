@@ -11,7 +11,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 REPO="$(pwd)"
 BENCH="${ESDM_BENCH:-$REPO/../esdm-bench}"
-TARGETS=(opencqrs opencqrs-postgres)
+TARGETS=(opencqrs-esdb opencqrs-postgres)
 APPS=("$@")
 [ ${#APPS[@]} -gt 0 ] || APPS=(todo directory search library external-systems courses)
 fail=0

@@ -21,7 +21,7 @@ class MissingGoldenTest {
 
     private int verdict(String app) throws IOException {
         return new ConformanceRunner(new OpenCqrsAdapter(), Path.of("."), 0, false)
-                .verdict(conformance, app, "opencqrs", OBSERVED);
+                .verdict(conformance, app, "opencqrs-esdb", OBSERVED);
     }
 
     // blueprint-test: C4-7.missing-golden-file-fails
@@ -29,7 +29,7 @@ class MissingGoldenTest {
     void anAppWithoutAGoldenFileFails() throws IOException {
         assertThat(verdict("no-golden-yet")).isPositive();
 
-        assertThat(Path.of("build", "c4", "no-golden-yet.opencqrs.observations.json"))
+        assertThat(Path.of("build", "c4", "no-golden-yet.opencqrs-esdb.observations.json"))
                 .as("what it observed is still written, for a check by hand")
                 .exists();
     }

@@ -22,7 +22,9 @@ public final class AdapterRegistry {
     }
 
     public Adapter get(String name) {
-        Adapter adapter = adapters.get(name);
+        Adapter adapter = adapters.containsKey(name)
+                ? adapters.get(name)
+                : adapters.values().stream().filter(each -> each.slug().equals(name)).findFirst().orElse(null);
         if (adapter == null) {
             throw new IllegalArgumentException(
                     "Unknown target \"" + name + "\". Available: " + String.join(", ", adapters.keySet()));

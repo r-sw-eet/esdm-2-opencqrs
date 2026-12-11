@@ -24,7 +24,7 @@ final class ModulesEmitter {
     static final String FORMAT = "esdm-extensions.io/modules/v1";
     static final String GENERATOR = "esdm-2-opencqrs";
     /** The family blueprint version this generator implements (esdm-extensions blueprint/BLUEPRINT.md). */
-    static final String BLUEPRINT = "0.3.0";
+    static final String BLUEPRINT = "0.3.1";
 
     private ModulesEmitter() {}
 

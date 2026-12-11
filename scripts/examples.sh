@@ -29,7 +29,7 @@ for app in examples/*/; do
         continue
     fi
 
-    out="${app}generated/opencqrs"
+    out="${app}generated/opencqrs-esdb"
     count="$(find "$out" -type f -not -path "*/target/*" 2>/dev/null | wc -l)"
     if [ "$count" -lt 10 ]; then
         echo "FAIL: $name generated only $count files"

@@ -56,7 +56,7 @@ public class OpenCqrsAdapter implements Adapter {
 
     @Override
     public String slug() {
-        return "opencqrs";
+        return "opencqrs-esdb";
     }
 
     @Override
@@ -138,7 +138,7 @@ public class OpenCqrsAdapter implements Adapter {
         ProcessManagerEmitter.emit(project, model, basePackage);
         ExternalEmitter.emit(project, model, basePackage, wiring);
         emitTests(project, basePackage, model);
-        ModulesEmitter.emit(project, model, basePackage, name(), storeTemplate().equals("Postgres"));
+        ModulesEmitter.emit(project, model, basePackage, slug(), storeTemplate().equals("Postgres"));
 
         return project;
     }

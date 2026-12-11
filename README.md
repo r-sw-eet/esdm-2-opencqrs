@@ -17,7 +17,7 @@ a store.
 
 ## The ESDM generator family
 
-Version: v0.3.0 (blueprint 0.3: hash chain with `ops verify`, no lock or carrier held while a step waits, one test catalog for the family)
+Version: v0.3.1 (blueprint 0.3: hash chain with `ops verify`, no lock or carrier held while a step waits, one test catalog for the family)
 
 Implements blueprint 0.3 ([esdm-extensions/blueprint](https://github.com/r-sw-eet/esdm-extensions/blob/main/blueprint/BLUEPRINT.md)).
 
@@ -48,7 +48,7 @@ emitted app serves the diagram back at `/_dev/bpmn` for the domain console.
 
 | Target                     | Slug                | Event store                     | Read models    | Status                          |
 |----------------------------|---------------------|---------------------------------|----------------|---------------------------------|
-| `opencqrs-eventsourcingdb` | `opencqrs`          | EventSourcingDB (OpenCQRS 2.0)  | MongoDB `rm_*` | conformant                      |
+| `opencqrs-eventsourcingdb` | `opencqrs-esdb`     | EventSourcingDB (OpenCQRS 2.0)  | MongoDB `rm_*` | conformant                      |
 | `opencqrs-postgres`        | `opencqrs-postgres` | PostgreSQL (`eventstore` table) | MongoDB `rm_*` | prototype, needs an upstream PR |
 
 Both targets emit the same app; only the event store differs. The framework reaches its store through
@@ -255,7 +255,7 @@ Requires JDK 21 and Docker.
 ```sh
 ./gradlew run --args="targets"                          # what this repo can emit
 ./gradlew run --args="generate examples/todo"           # ESDM model in, app out
-cd examples/todo/generated/opencqrs && docker compose up --build
+cd examples/todo/generated/opencqrs-esdb && docker compose up --build
 ```
 
 `bin/esdmgen <args>` is the same CLI without the `--args=` quoting, for tools that append their own

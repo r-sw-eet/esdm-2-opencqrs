@@ -45,14 +45,14 @@ autoconfigure/starter pairs for each, and `framework-test`.
 
 ## 2. Target
 
-| Field       | Value                                                    |
-|-------------|----------------------------------------------------------|
-| Target id   | `opencqrs-eventsourcingdb`                               |
-| Slug        | `opencqrs` (output lands in `<app>/generated/opencqrs/`) |
-| Event store | EventSourcingDB, via OpenCQRS `esdb-client`              |
-| Read models | MongoDB (`rm_*` collections), Spring Data MongoDB        |
-| HTTP        | Spring Web MVC                                           |
-| Build       | Maven (emitted app), Gradle (the generator itself)       |
+| Field       | Value                                                              |
+|-------------|--------------------------------------------------------------------|
+| Target id   | `opencqrs-eventsourcingdb`                                         |
+| Slug        | `opencqrs-esdb` (output lands in `<app>/generated/opencqrs-esdb/`) |
+| Event store | EventSourcingDB, via OpenCQRS `esdb-client`                        |
+| Read models | MongoDB (`rm_*` collections), Spring Data MongoDB                  |
+| HTTP        | Spring Web MVC                                                     |
+| Build       | Maven (emitted app), Gradle (the generator itself)                 |
 
 **One target, not two.** Every sibling carries two targets along the event-store axis. OpenCQRS is
 bound to EventSourcingDB, so that axis collapses. A second Java target would have to come from a
@@ -161,7 +161,7 @@ Package root from `esdmgen.yaml` `options.basePackage` (a new option the other t
 default `app.<domain>`.
 
 ```
-generated/opencqrs/
+generated/opencqrs-esdb/
   pom.xml                       Spring Boot parent, OpenCQRS starter, spring-boot-starter-data-mongodb,
                                 spring-boot-starter-web, framework-test (test scope)
   Dockerfile                    maven:3.9-eclipse-temurin-21 builder -> eclipse-temurin:21-jre
@@ -356,8 +356,8 @@ match the golden observations with no unregistered divergences. **This phase nee
 change** in `esdm-extensions`: add the target slug to each scenario's `targets:` list and list the
 new runner in the conformance README. Per workspace rule, those edits stay uncommitted for review.
 
-*Built. The slug registered in `targets:` is `opencqrs` (the adapter's `slug()`, matching how the
-other repos list `nimbus`/`python`, not the full target id). `todo`, `orders` and `manufacturing`
+*Built. The slug registered in `targets:` is `opencqrs-esdb` (the adapter's `slug()`: the generator and its
+store, as every sibling names its targets, not the full target id). `todo`, `orders` and `manufacturing`
 pass; `commerce`/`factory` have no golden files. The runner lives in `conformance/` rather than a shell
 script - `scripts/conformance.sh` just forwards to it, so the harness is Java like the rest.*
 

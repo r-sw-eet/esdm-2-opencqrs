@@ -87,7 +87,7 @@ class EmittedAppTest {
     void theReferenceAppIsTheGeneratedTodoApp(@TempDir Path out) throws IOException {
         assertThat(new picocli.CommandLine(new io.github.rsweet.esdm2opencqrs.Main())
                 .execute("generate", "examples/todo", "--skip-lint", "--target", "opencqrs-eventsourcingdb", "--out", out.toString())).isZero();
-        Path generated = out.resolve("opencqrs");
+        Path generated = out.resolve("opencqrs-esdb");
         Path reference = Path.of("reference/todo");
         Set<String> emitted = files(generated);
         assertThat(files(reference)).isEqualTo(emitted);

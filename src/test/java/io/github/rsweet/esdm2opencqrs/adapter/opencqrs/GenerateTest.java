@@ -137,7 +137,7 @@ class GenerateTest {
             Path out = base.resolve(target);
             Path app = GeneratedApp.copyOf("courses");
             assertThat(generate(app, target, "--out", out.toString()).exit()).isZero();
-            Path written = out.resolve(target.equals("opencqrs-postgres") ? target : "opencqrs");
+            Path written = out.resolve(target.equals("opencqrs-postgres") ? target : "opencqrs-esdb");
             Path list = written.resolve(".generated-files");
             List<String> first = Files.readAllLines(list);
             List<String> gone = first.stream().filter(path -> path.contains("BillAndTell")).toList();

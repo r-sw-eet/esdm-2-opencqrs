@@ -22,6 +22,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /** The generator as a program: its commands, its refusals and the files around the code. */
 class GeneratorTest {
@@ -236,6 +237,28 @@ class GeneratorTest {
             assertThat(target.values()).allSatisfy(value -> assertThat(value).asString().isNotBlank());
             assertThat(generate(Path.of("examples/todo"), target.get("name").equals("opencqrs-postgres"), "--skip-lint").exit()).isZero();
         }
+    }
+
+    // blueprint-test: R7-19.slug-names-the-store
+    @Test
+    void slugNamesTheStore(@TempDir Path base) throws IOException {
+        Ran ran = run(null, generator("targets", "--json"));
+        assertThat(ran.exit()).isZero();
+        Map<String, String> shortNames = Map.of("eventsourcingdb", "esdb", "postgresql", "postgres");
+        List<String> slugs = new ArrayList<>();
+        for (Object each : (List<?>) Family.JSON.readValue(ran.output(), Object.class)) {
+            Map<String, Object> target = Vectors.object(each);
+            String slug = String.valueOf(target.get("slug"));
+            Path out = base.resolve(slug);
+            assertThat(run(out, generator("generate", "examples/todo", "--skip-lint", "--target", slug, "--out", out.toString())).exit()).isZero();
+            try (Stream<Path> written = Files.list(out)) {
+                assertThat(written.map(folder -> folder.getFileName().toString())).containsExactly(slug);
+            }
+            Map<String, Object> modules = Vectors.object(Family.JSON.readValue(Files.readString(out.resolve(slug).resolve("modules.json")), Object.class));
+            assertThat(slug).isEqualTo("opencqrs-" + shortNames.get(String.valueOf(modules.get("eventStore"))));
+            slugs.add(slug);
+        }
+        assertThat(slugs).containsExactlyInAnyOrder("opencqrs-esdb", "opencqrs-postgres").doesNotHaveDuplicates();
     }
 
     // ---- the compose file -----------------------------------------------------------------------------------
